@@ -901,7 +901,7 @@ namespace dx {
         std::vector<int32_t>& pendingCounts = scratchPendingCounts;
         pendingPoints.clear();
         pendingCounts.clear();
-        auto processPolygon = [&](int32_t index, uint32_t planeMask, bool singlePlane) {
+        auto processPolygon = [&](int32_t index, uint32_t planeMask) {
             const OccNode& node = occNodes[static_cast<size_t>(index)];
             if (node.polyCount < 3 || !(view.zoneMask & node.emitZoneMask)) {
                 return;
@@ -970,14 +970,6 @@ namespace dx {
             }
             const int32_t mirror = mirrorsActive && (flags & PF_Mirrored) ? static_cast<int32_t>(node.mirror) : -1;
             const bool occluder = mirror >= 0 || backdrop || !(flags & (PF_Masked | PF_Translucent | PF_Modulated | PF_Invisible | PF_Portal));
-            if (singlePlane && mirror < 0 && !backdrop && occluder && (side > 0 || twoSided)) {
-                if (!spans.testAndCoverPolygon(screen, count, sequence + 1)) {
-                    return;
-                }
-                visibility->nodes.push_back(index);
-                visibility->nodeSequence.push_back(sequence++);
-                return;
-            }
             scratchSpans.clear();
             if (!spans.polygonVisible(screen, count, (mirror >= 0 || backdrop) ? &scratchSpans : nullptr)) {
                 return;
@@ -1042,14 +1034,12 @@ namespace dx {
             if (headNode.polyCount >= 3) {
                 __builtin_prefetch(occPoints + headNode.polyStart, 0, 1);
             }
-            const int32_t firstNext = headNode.iPlane;
-            const bool singlePlane = (firstNext < 0 || firstNext == index);
             for (int32_t plane = index; plane >= 0 && static_cast<size_t>(plane) < nodeCount;) {
                 const int32_t next = occNodes[static_cast<size_t>(plane)].iPlane;
                 if (next >= 0 && next != plane && static_cast<size_t>(next) < nodeCount) {
                     __builtin_prefetch(&occNodes[static_cast<size_t>(next)], 0, 1);
                 }
-                processPolygon(plane, planeMask, singlePlane);
+                processPolygon(plane, planeMask);
                 if (next == plane) {
                     break;
                 }
