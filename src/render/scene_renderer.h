@@ -35,15 +35,32 @@ namespace dx {
     UTexture* spriteAnimOnceFrame(UObject* actor, UTexture* texture);
     bool drawnAsSprite(uint8_t drawType);
 
+    struct BatchFlushStats {
+        float prepareMs = 0;
+        float uploadMs = 0;
+        float submitMs = 0;
+    };
+
     struct RenderStats {
         float lightsMs = 0;
         float occludeMs = 0;
         float skyMs = 0;
         float bspMs = 0;
         float actorsMs = 0;
+        float mirrorsMs = 0;
+        float moverMirrorsMs = 0;
+        float mirrorOcclusionMs = 0;
+        float mirrorSceneMs = 0;
+        int mirrorViews = 0;
         float actCandMs = 0;
         float actEmitMs = 0;
+        float actVisibilityMs = 0;
+        float actMeshEmitMs = 0;
+        float actBrushEmitMs = 0;
         float actFlushMs = 0;
+        float actBrushFlushMs = 0;
+        float actDecalFlushMs = 0;
+        BatchFlushStats actMeshFlush;
         float actWaitMs = 0;
         float actTransMs = 0;
         float transSurfMs = 0;
@@ -67,6 +84,12 @@ namespace dx {
         int meshRebGeom = 0;
         int meshRebUncache = 0;
         int meshRebLight = 0;
+        int canvasBatches = 0;
+        int canvasVerts = 0;
+        int canvasSamplerSwitches = 0;
+        int canvasScissorSwitches = 0;
+        int canvasTexSwitches = 0;
+        int canvasStateSwitches = 0;
     };
 
     struct RenderOptions {
@@ -88,6 +111,8 @@ namespace dx {
         SceneRenderer& operator=(const SceneRenderer&) = delete;
 
         void beginFrame(int width, int height);
+        void beginAsyncProcedural(double nextTime);
+        void waitAsyncProcedural();
         void drawScene(ULevel* level, const std::vector<UObject*>& actors, const Vector& location, const Rotator& rotation, float fov, UObject* viewActor);
         void drawSceneRect(ULevel* level, const std::vector<UObject*>& actors, const Vector& location, const Rotator& rotation, float fov, UObject* viewActor, int x, int y, int width, int height);
         void drawActorOverlay(UObject* actor, const Vector& viewLocation, const Rotator& viewRotation, float fov, bool clearZ);
@@ -101,6 +126,13 @@ namespace dx {
         void setTime(double seconds);
         void setViewportTime(double seconds);
         void setRenderMode(RenderMode mode);
+        void setBatchProfiling(bool enabled) { batchProfiling = enabled; }
+        void setParallelMirrorActors(bool enabled) { parallelMirrorActors = enabled; }
+        void setParallelSkyActors(bool enabled) { parallelSkyActors = enabled; }
+        void setSkyActorsWithLights(bool enabled) { skyActorsWithLights = enabled; }
+        void setMoverMirrorIndex(bool enabled) { useMoverMirrorIndex = enabled; }
+        void setBspVisibilityCache(bool enabled) { bspVisibilityCache = enabled; }
+        void setDecalClipCache(bool enabled) { decalClipCache = enabled; }
         const RenderStats& stats() const { return frameStats; }
 
         std::function<bool(UObject* actor, const std::function<void(UObject* item)>& emit)> iteratorHook;
@@ -159,6 +191,19 @@ namespace dx {
             std::vector<ScreenSpan> backdropSpans;
         };
 
+        struct VisibilityCacheEntry {
+            std::array<float, 14 + 8 * 4> camera {};
+            uint64_t zones = 0;
+            int32_t width = 0;
+            int32_t height = 0;
+            int32_t recursion = 0;
+            int32_t clipCount = 0;
+            bool backdrop = false;
+            bool restricted = false;
+            std::vector<ScreenSpan> open;
+            std::shared_ptr<ViewVisibility> visibility;
+        };
+
         struct FogCache {
             bool valid = false;
             bool fogged = false;
@@ -171,17 +216,19 @@ namespace dx {
 
         struct OccNode {
             Plane plane;
+            Vector boundCenter {};
+            Vector boundExtent {};
             uint64_t zoneMask = 0;
             uint64_t emitZoneMask = 0;
             int32_t front = -1;
             int32_t back = -1;
             int32_t iPlane = -1;
             int32_t leaf[2] = { -1, -1 };
-            int32_t renderBound = -1;
             uint32_t flags = 0;
             int32_t polyStart = 0;
             uint16_t polyCount = 0;
             int16_t mirror = -1;
+            uint8_t hasBound = 0;
         };
 
         struct LevelData {
@@ -333,7 +380,15 @@ namespace dx {
             uint8_t rawStyle = 0;
             UObject* rawSkin = nullptr;
             UObject* rawTexture = nullptr;
+            bool groupsDirty = false;
             std::vector<EmittedGroup> groups;
+            LightState workerLights;
+            uint64_t workerLightsFrame = 0;
+            std::vector<Vector> prelit;
+            std::vector<uint8_t> prelitDone;
+            Vector prelitAmbient {};
+            float prelitScaleGlow = 0;
+            uint64_t prelitFrame = 0;
         };
 
         struct BrushDrawCache {
@@ -401,7 +456,12 @@ namespace dx {
         bool drawMirrors(const View& view, const std::vector<UObject*>& actors);
         void drawFrameContent(const View& view, const std::vector<UObject*>& actors, UObject* viewActor, bool occlude);
         void applyClip(const View& view);
-        void drawSky(const View& frame, const std::vector<UObject*>& actors, UObject* viewActor);
+        struct SkyActorSelection {
+            uint8_t zoneIndex = 0;
+            std::vector<UObject*> actors;
+        };
+
+        void drawSky(const View& frame, const std::vector<UObject*>& actors, UObject* viewActor, const SkyActorSelection* selection = nullptr);
         void markMirror(const View& view, const MirrorSurface& mirror);
         void collectMoverMirrors(const std::vector<UObject*>& actors);
         void drawMoverMirrorDepth(const View& view);
@@ -411,21 +471,23 @@ namespace dx {
         Vector meshFog(const Vector& point, const View& view, size_t count) const;
         void drawActors(const std::vector<UObject*>& actors, const View& view, UObject* viewActor, bool occlude, bool preGathered = false);
         void gatherActorCandidates(const std::vector<UObject*>& actors, const View& view, UObject* viewActor);
+        void prepareAsyncActors(const View& view, UObject* viewActor, bool occlude);
+        void prewarmMesh(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, MeshDrawCache* preResolvedCache);
         bool actorBounds(UObject* actor, Vector& center, float& radius) const;
         void cullOccluded(std::vector<UObject*>& candidates, const View& view);
         void applyView(const View& view);
-        void drawActor(UObject* actor, const View& view);
+        void drawActor(UObject* actor, const View& view, bool profileEmission = false);
         void drawMesh(UObject* actor, const View& view);
         void drawMeshWith(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, MeshDrawCache* preResolvedCache = nullptr);
         void drawSprite(UObject* actor, const View& view);
         void drawBrush(UObject* actor, const View& view);
         void drawMoverSurfaces(UObject* actor, UModel* brush);
-        int flushMeshBatches();
+        int flushMeshBatches(BatchFlushStats* stats = nullptr);
         void flushTranslucent(const View& view);
         void drawGroup(uint32_t flags, uint32_t texture, const GroupExtra& extra, const std::vector<GLVertex>& vertices);
         void setActorOrder(UObject* actor, const View& view, int32_t knownLeaf = -1);
         void queueTranslucent(uint32_t flags, uint32_t texture, const GroupExtra& extra, const std::vector<GLVertex>& vertices);
-        int flushBatches(BatchQueue& queue);
+        int flushBatches(BatchQueue& queue, BatchFlushStats* stats = nullptr);
         View makeView(const Vector& location, const Rotator& rotation, float fov, float nearPlane);
         View makeView(const Vector& location, const Coords& axes, float fov, float nearPlane);
         UObject* zoneActor(uint8_t zone) const;
@@ -445,7 +507,7 @@ namespace dx {
         bool sphereReachesLeaf(const Vector& center, float radius, int32_t leaf) const;
         float actorRadius(UObject* actor) const;
         Vector actorLight(UObject* actor, const Vector& point, const Vector& normal, const Vector& ambient, float scaleGlow, bool unlit, const Vector* eye);
-        void collectLights(const std::vector<UObject*>& actors);
+        void collectLights(const std::vector<UObject*>& actors, SkyActorSelection* sky = nullptr);
         void collectDynamicLights(const Vector& viewLocation);
         void drawDecal(UObject* actor, const View& view);
         bool sameLights(const LightState& state) const;
@@ -464,6 +526,35 @@ namespace dx {
         LevelData levelData;
         std::vector<UObject*> lights;
         std::vector<UObject*> nonStaticLights;
+        std::vector<UObject*> dynamicLightCandidates;
+        std::vector<UObject*> coronaLightCandidates;
+        std::vector<UObject*> volumetricLightCandidates;
+        std::vector<UObject*> staticLightActors;
+        std::vector<UObject*> staticDynamicLightCandidates;
+        std::vector<UObject*> staticCoronaLightCandidates;
+        std::vector<UObject*> staticVolumetricLightCandidates;
+        struct StaticGatherEntry {
+            UObject* actor = nullptr;
+            Vector loc {};
+            float radius = 0.0f;
+            int32_t leaf = -1;
+            uint8_t zone = 0;
+            uint8_t drawType = 0;
+            uint8_t hasIterator = 0;
+        };
+        std::vector<UObject*> placedDynamicActors;
+        std::vector<StaticGatherEntry> staticGatherActors;
+        std::vector<UObject*> placedDynamicGatherActors;
+        ULevel* staticGatherLevel = nullptr;
+        size_t staticGatherFirstDyn = 0;
+        std::vector<PreparedLight> staticLightPrepared;
+        std::vector<Vector> staticLightColors;
+        std::vector<size_t> staticAnimatedLightIndices;
+        std::vector<UObject*> staticSkyActors;
+        ULevel* staticLightLevel = nullptr;
+        size_t staticLightFirstDyn = 0;
+        uint8_t staticSkyZoneIndex = 0;
+        float staticLightLevelBrightness = -1.0f;
         std::vector<UObject*> scratchAccepted;
         std::vector<PreparedLight> lightPrepared;
         std::vector<Vector> lightColors;
@@ -570,6 +661,8 @@ namespace dx {
         std::vector<int32_t> scratchAllCounts;
         std::vector<ScreenSpan> scratchSpans;
         std::vector<std::shared_ptr<ViewVisibility>> visibilityPool;
+        std::array<VisibilityCacheEntry, 8> visibilityCache;
+        size_t nextVisibilityCache = 0;
         std::vector<ScreenPoint> scratchPendingPoints;
         std::vector<int32_t> scratchPendingCounts;
         struct OccStackEntry {
@@ -615,10 +708,32 @@ namespace dx {
         double currentTime = 0;
         double startTime = 0;
         float gammaExponent = 1;
+        UTexture* cachedMatrixTexture = nullptr;
         bool offscreen = false;
         RenderOptions options;
         RenderMode renderMode = RenderMode::Textured;
         RenderStats frameStats;
+        bool batchProfiling = false;
+        bool parallelMirrorActors = false;
+#ifdef __ANDROID__
+        bool parallelSkyActors = true;
+        bool skyActorsWithLights = true;
+        bool useMoverMirrorIndex = true;
+#else
+        bool parallelSkyActors = false;
+        bool skyActorsWithLights = false;
+        bool useMoverMirrorIndex = false;
+#endif
+        const std::vector<UObject*>* moverMirrorActorSource = nullptr;
+        uint64_t moverMirrorActorVersion = 0;
+        std::vector<UObject*> moverMirrorCandidates;
+#ifdef __ANDROID__
+        bool bspVisibilityCache = true;
+        bool decalClipCache = true;
+#else
+        bool bspVisibilityCache = false;
+        bool decalClipCache = false;
+#endif
 
         struct Worker {
             std::thread thread;
@@ -634,5 +749,6 @@ namespace dx {
             void wait();
         };
         Worker worker;
+        bool proceduralAsyncActive = false;
     };
 }

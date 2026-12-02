@@ -171,6 +171,61 @@ namespace {
     }
 }
 
+TEST_CASE("The property step fast path preserves values, lvalues and bytecode position", "[data][vm-step]")
+{
+    initEngine();
+    dx::UClass* cls = testInfoClass();
+    auto* self = dx::objects::newObject(cls, dx::objects::packageObject(dx::Name("Transient")), dx::Name(), 0);
+    auto* member = xnumProperty(cls);
+    auto* localArray = makeParam("LocalArray", 0);
+    localArray->arrayDim = 2;
+    const int32_t defaultValue = xnum(cls->defaultObject);
+    xnum(self) = defaultValue == 42 ? 43 : 42;
+    int32_t localValues[] = { 11, 19 };
+    const struct {
+        uint8_t token;
+        dx::UProperty* property;
+        int32_t* source;
+    } accesses[] = {
+        { 0x00, localArray, localValues },
+        { 0x01, member, &xnum(self) },
+        { 0x02, member, &xnum(cls->defaultObject) },
+        { 0x29, localArray, localValues },
+    };
+
+    const bool original = dx::vm::fastPropertyStep;
+    for (bool fast : { false, true }) {
+        dx::vm::fastPropertyStep = fast;
+        for (const auto& access : accesses) {
+            CAPTURE(fast, access.token);
+            Bytes bytes;
+            bytes.op({ access.token }).object(access.property).op({ dx::vm::EX_Nothing });
+            dx::Frame frame;
+            frame.object = self;
+            frame.locals = reinterpret_cast<uint8_t*>(localValues);
+            frame.code = bytes.data.data();
+            int32_t result[] = { -1, -1 };
+            frame.step(self, result);
+            CHECK(result[0] == access.source[0]);
+            CHECK(result[1] == -1);
+            CHECK(frame.prop == access.property);
+            CHECK(frame.propAddr == reinterpret_cast<uint8_t*>(access.source));
+            CHECK(frame.code == bytes.data.data() + 5);
+
+            frame.code = bytes.data.data();
+            frame.step(self, nullptr);
+            CHECK(frame.propAddr == reinterpret_cast<uint8_t*>(access.source));
+            if (access.property == localArray) {
+                frame.code = bytes.data.data();
+                frame.step(self, result, true);
+                CHECK(result[0] == localValues[0]);
+                CHECK(result[1] == localValues[1]);
+            }
+        }
+    }
+    dx::vm::fastPropertyStep = original;
+}
+
 TEST_CASE("vector to string conversion prints six decimals like the original", "[data]")
 {
     initEngine();

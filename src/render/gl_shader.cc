@@ -1111,10 +1111,31 @@ void main()
 
     void UberShader::setDynamicLights(const std::vector<DynamicLight>& lights)
     {
+        size_t count = std::min(lights.size(), MaxDynamicLights);
+        if (count == 0 && state.lightCount == 0) {
+            return;
+        }
         float* positions = state.lightPositions;
         float* colors = state.lightColors;
         float* directions = state.lightDirections;
-        size_t count = std::min(lights.size(), MaxDynamicLights);
+        if (count == static_cast<size_t>(state.lightCount)) {
+            bool same = true;
+            for (size_t i = 0; i < count; i++) {
+                const DynamicLight& light = lights[i];
+                if (positions[i * 4 + 0] != light.location.x || positions[i * 4 + 1] != light.location.y
+                    || positions[i * 4 + 2] != light.location.z || positions[i * 4 + 3] != light.radius
+                    || colors[i * 4 + 0] != light.color.x || colors[i * 4 + 1] != light.color.y
+                    || colors[i * 4 + 2] != light.color.z || directions[i * 4 + 0] != light.direction.x
+                    || directions[i * 4 + 1] != light.direction.y || directions[i * 4 + 2] != light.direction.z
+                    || directions[i * 4 + 3] != light.cone) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                return;
+            }
+        }
         for (size_t i = 0; i < count; i++) {
             const DynamicLight& light = lights[i];
             positions[i * 4 + 0] = light.location.x;

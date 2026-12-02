@@ -855,14 +855,24 @@ namespace dx {
                 }
             }
             float scale = deltaSeconds != -1.0f ? 20.0f / deltaSeconds : 0.0f;
-            for (UProperty* property : player->cls->properties) {
-                if ((property->propertyFlags & CPF_Input) && property->type == PropType::Float) {
-                    float* ptr = reinterpret_cast<float*>(player->data + property->offset);
-                    *ptr *= scale;
-                    if (deltaSeconds != -1.0f) {
-                        if (auto it = state.joyAxes.find(ptr); it != state.joyAxes.end()) {
-                            *ptr += it->second * 300.0f;
-                        }
+            static const UClass* cachedInputClass = nullptr;
+            static std::vector<size_t> cachedInputFloatOffsets;
+            if (cachedInputClass != player->cls) {
+                cachedInputFloatOffsets.clear();
+                for (UProperty* property : player->cls->properties) {
+                    if ((property->propertyFlags & CPF_Input) && property->type == PropType::Float) {
+                        cachedInputFloatOffsets.push_back(property->offset);
+                    }
+                }
+                cachedInputClass = player->cls;
+            }
+            const bool applyJoy = deltaSeconds != -1.0f && !state.joyAxes.empty();
+            for (size_t offset : cachedInputFloatOffsets) {
+                float* ptr = reinterpret_cast<float*>(player->data + offset);
+                *ptr *= scale;
+                if (applyJoy) {
+                    if (auto it = state.joyAxes.find(ptr); it != state.joyAxes.end()) {
+                        *ptr += it->second * 300.0f;
                     }
                 }
             }

@@ -24,7 +24,10 @@ namespace dx {
             Vector max;
             Vector lastBrushLoc;
             Rotator lastBrushRot;
+            float lastRadius = 0;
+            float lastHeight = 0;
             bool hasBrushCache = false;
+            bool hasCylinderCache = false;
             int32_t x0 = 0;
             int32_t y0 = 0;
             int32_t x1 = 0;
@@ -55,5 +58,6 @@ namespace dx {
         uint32_t queryStamp = 0;
         uint32_t syncStamp = 0;
         size_t syncedStaticCount = 0;
+        size_t syncedDynamicCount = 0;
     };
 }

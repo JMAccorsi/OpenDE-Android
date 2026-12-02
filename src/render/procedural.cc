@@ -1363,7 +1363,7 @@ namespace dx {
                 const int32_t row = even ? ((y << 1) - 1) : (y << 1);
                 uint8_t* pixRow0 = pixelData + static_cast<size_t>((row & vmask) * usize);
                 uint8_t* pixRow1 = pixelData + static_cast<size_t>(((row + 1) & vmask) * usize);
-                for (int32_t x = 0; x < xdim; x++) {
+                auto stepMasked = [&](int32_t x) {
                     const int32_t x0 = (x + base) & xMask;
                     const int32_t x1 = (x0 + 1) & xMask;
                     const int32_t x2 = (x0 + 2) & xMask;
@@ -1389,6 +1389,42 @@ namespace dx {
                     pixRow1[col0] = table[fb + hd];
                     pixRow0[col0] = table[right + ((fb + ea) >> 1)];
                     pixRow1[col1] = table[hd + hd];
+                };
+                if (xdim >= 4) {
+                    stepMasked(0);
+                    stepMasked(1);
+                    stepMasked(2);
+                    for (int32_t x = 3; x < xdim - 1; x++) {
+                        const int32_t x0 = x + base;
+                        const uint8_t* p = prevLine + x0;
+                        const uint8_t* n = nextLine + x0;
+                        const int32_t a = p[0];
+                        const int32_t c = p[1];
+                        const int32_t e = p[2];
+                        const int32_t g = p[3];
+                        const int32_t b = n[0];
+                        const int32_t d = n[1];
+                        const int32_t f = n[2];
+                        const int32_t h = n[3];
+                        uint8_t& dest = curLine[x];
+                        dest = wave[(e + g + f + h) - (dest << 1)];
+                        const int32_t ea = e - a;
+                        const int32_t fb = f - b;
+                        const int32_t gc = g - c;
+                        const int32_t hd = h - d;
+                        const int32_t col0 = even ? ((x << 1) - 1) : (x << 1);
+                        const int32_t col1 = col0 + 1;
+                        const int32_t right = (gc + hd) >> 1;
+                        pixRow0[col1] = table[right << 1];
+                        pixRow1[col0] = table[fb + hd];
+                        pixRow0[col0] = table[right + ((fb + ea) >> 1)];
+                        pixRow1[col1] = table[hd + hd];
+                    }
+                    stepMasked(xdim - 1);
+                } else {
+                    for (int32_t x = 0; x < xdim; x++) {
+                        stepMasked(x);
+                    }
                 }
             }
         }
@@ -1549,7 +1585,14 @@ namespace dx {
         }
         const uint8_t* src = state.pixels.data();
         uint32_t* dst = reinterpret_cast<uint32_t*>(rgba.data());
-        for (size_t i = 0; i < pixelCount; i++) {
+        size_t i = 0;
+        for (; i + 4 <= pixelCount; i += 4) {
+            dst[i + 0] = lut[src[i + 0]];
+            dst[i + 1] = lut[src[i + 1]];
+            dst[i + 2] = lut[src[i + 2]];
+            dst[i + 3] = lut[src[i + 3]];
+        }
+        for (; i < pixelCount; i++) {
             dst[i] = lut[src[i]];
         }
         return true;

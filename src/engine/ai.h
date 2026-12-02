@@ -41,6 +41,7 @@ namespace dx {
         void serialize(Reader& reader, Linker& source) override;
 
         float score = 0;
+        Vector cachedLoc {};
         AIValues slots[16];
         AIValues persist;
     };

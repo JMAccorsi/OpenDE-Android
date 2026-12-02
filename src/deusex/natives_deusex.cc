@@ -3,6 +3,7 @@
 #include "core/vm.h"
 #include "deusex/deusex.h"
 #include "engine/actor.h"
+#include "engine/decal.h"
 #include "engine/latent.h"
 #include "engine/props_consys.h"
 #include "engine/props_deusex.h"
@@ -119,29 +120,69 @@ namespace dx {
             bindConversations(self);
         }
 
+        struct AllianceExLayout {
+            UClass* cls = nullptr;
+            size_t offset = 0;
+            int32_t arrayDim = 0;
+            size_t elemSize = 0;
+            size_t nameOffset = 0;
+            size_t levelOffset = 0;
+            size_t agitationOffset = 0;
+            bool valid = false;
+        };
+
+        const AllianceExLayout& allianceExLayout(UObject* self)
+        {
+            static AllianceExLayout cached;
+            if (cached.cls == self->cls && cached.valid) {
+                return cached;
+            }
+            static std::unordered_map<UClass*, AllianceExLayout> cache;
+            auto it = cache.find(self->cls);
+            if (it != cache.end()) {
+                cached = it->second;
+                return cached;
+            }
+            AllianceExLayout layout;
+            layout.cls = self->cls;
+            static const Name nameAlliancesEx("AlliancesEx");
+            UProperty* property = self->cls ? self->cls->findProperty(nameAlliancesEx) : nullptr;
+            if (property && property->structType) {
+                static const Name nameAllianceName("AllianceName");
+                static const Name nameAllianceLevel("AllianceLevel");
+                static const Name nameAgitationLevel("AgitationLevel");
+                UProperty* nameProperty = property->structType->findProperty(nameAllianceName);
+                UProperty* levelProperty = property->structType->findProperty(nameAllianceLevel);
+                UProperty* agitationProperty = property->structType->findProperty(nameAgitationLevel);
+                if (nameProperty && levelProperty && agitationProperty) {
+                    layout.offset = property->offset;
+                    layout.arrayDim = property->arrayDim;
+                    layout.elemSize = property->elementSize();
+                    layout.nameOffset = nameProperty->offset;
+                    layout.levelOffset = levelProperty->offset;
+                    layout.agitationOffset = agitationProperty->offset;
+                    layout.valid = true;
+                }
+            }
+            cached = layout;
+            return cache.emplace(self->cls, layout).first->second;
+        }
+
         uint8_t allianceType(UObject* self, Name alliance)
         {
             uint8_t result = 1;
-            static const Name nameAlliancesEx("AlliancesEx");
-            UProperty* property = self->cls->findProperty(nameAlliancesEx);
-            if (property && property->structType) {
-                UStruct* layout = property->structType;
-                static const Name nameAllianceName("AllianceName");
-                UProperty* nameProperty = layout->findProperty(nameAllianceName);
-                static const Name nameAllianceLevel("AllianceLevel");
-                UProperty* levelProperty = layout->findProperty(nameAllianceLevel);
-                static const Name nameAgitationLevel("AgitationLevel");
-                UProperty* agitationProperty = layout->findProperty(nameAgitationLevel);
-                for (int32_t i = 0; i < property->arrayDim; i++) {
-                    uint8_t* entry = self->data + property->offset + static_cast<size_t>(i) * property->elementSize();
-                    if (*reinterpret_cast<Name*>(entry + nameProperty->offset) != alliance) {
+            const AllianceExLayout& layout = allianceExLayout(self);
+            if (layout.valid) {
+                for (int32_t i = 0; i < layout.arrayDim; i++) {
+                    const uint8_t* entry = self->data + layout.offset + static_cast<size_t>(i) * layout.elemSize;
+                    if (*reinterpret_cast<const Name*>(entry + layout.nameOffset) != alliance) {
                         continue;
                     }
-                    float level = *reinterpret_cast<float*>(entry + levelProperty->offset);
-                    float agitation = *reinterpret_cast<float*>(entry + agitationProperty->offset);
-                    if (level < 0 || agitation >= 1.0f) {
+                    float level = *reinterpret_cast<const float*>(entry + layout.levelOffset);
+                    float agitation = *reinterpret_cast<const float*>(entry + layout.agitationOffset);
+                    if (level < 0.0f || agitation >= 1.0f) {
                         result = 2;
-                    } else if (level > 0) {
+                    } else if (level > 0.0f) {
                         result = 0;
                     }
                     break;
@@ -172,6 +213,25 @@ namespace dx {
             return other ? allianceType(self, pawn::Alliance(other)) : 1;
         }
 
+        bool isValidEnemyHelper(UObject* self, UObject* enemy, bool checkAlliance)
+        {
+            bool valid = enemy && enemy != self && !enemy->destroyed && isPawn(enemy) && pawn::Health(enemy) > 0 && !actor::bDeleteMe(enemy);
+            if (valid) {
+                uint8_t* detectable = field(enemy, "bDetectable");
+                if (detectable && !*reinterpret_cast<uint32_t*>(detectable)) {
+                    valid = false;
+                }
+                uint8_t* ignore = field(enemy, "bIgnore");
+                if (ignore && *reinterpret_cast<uint32_t*>(ignore)) {
+                    valid = false;
+                }
+            }
+            if (valid && checkAlliance) {
+                valid = pawnAllianceType(self, enemy) == 2;
+            }
+            return valid;
+        }
+
         void nativeGetAllianceType(UObject* self, Frame& stack, void* result)
         {
             Name alliance = vm::get<Name>(stack);
@@ -191,21 +251,7 @@ namespace dx {
             UObject* enemy = vm::get<UObject*>(stack);
             bool checkAlliance = vm::getBoolOpt(stack, true);
             vm::finish(stack);
-            bool valid = enemy && enemy != self && !enemy->destroyed && isPawn(enemy) && pawn::Health(enemy) > 0 && !actor::bDeleteMe(enemy);
-            if (valid) {
-                uint8_t* detectable = field(enemy, "bDetectable");
-                if (detectable && !*reinterpret_cast<uint32_t*>(detectable)) {
-                    valid = false;
-                }
-                uint8_t* ignore = field(enemy, "bIgnore");
-                if (ignore && *reinterpret_cast<uint32_t*>(ignore)) {
-                    valid = false;
-                }
-            }
-            if (valid && checkAlliance) {
-                valid = pawnAllianceType(self, enemy) == 2;
-            }
-            vm::retBool(result, valid);
+            vm::retBool(result, isValidEnemyHelper(self, enemy, checkAlliance));
         }
 
         void nativeAddCarcass(UObject* self, Frame& stack, void*)
@@ -1002,15 +1048,33 @@ namespace dx {
             float agitationDecay = sustainDecay(scriptedpawn::AgitationTimer(pawn), scriptedpawn::AgitationDecayRate(pawn));
             if (scriptedpawn::bAlliancesChanged(pawn) && agitationDecay > 0) {
                 scriptedpawn::bAlliancesChanged(pawn) = 0;
-                static const Name nameAlliancesEx("AlliancesEx");
-                UProperty* property = pawn->cls->findProperty(nameAlliancesEx);
-                if (property && property->structType) {
+                static UClass* cachedAlliancesCls = nullptr;
+                static UProperty* cachedArrayProp = nullptr;
+                static UProperty* cachedNameProp = nullptr;
+                static UProperty* cachedAgitationProp = nullptr;
+                static UProperty* cachedPermanentProp = nullptr;
+                if (pawn->cls != cachedAlliancesCls) {
+                    cachedAlliancesCls = pawn->cls;
+                    static const Name nameAlliancesEx("AlliancesEx");
                     static const Name nameAllianceName("AllianceName");
                     static const Name nameAgitationLevel("AgitationLevel");
                     static const Name namePermanent("bPermanent");
-                    UProperty* nameProperty = property->structType->findProperty(nameAllianceName);
-                    UProperty* agitationProperty = property->structType->findProperty(nameAgitationLevel);
-                    UProperty* permanentProperty = property->structType->findProperty(namePermanent);
+                    cachedArrayProp = cachedAlliancesCls ? cachedAlliancesCls->findProperty(nameAlliancesEx) : nullptr;
+                    if (cachedArrayProp && cachedArrayProp->structType) {
+                        cachedNameProp = cachedArrayProp->structType->findProperty(nameAllianceName);
+                        cachedAgitationProp = cachedArrayProp->structType->findProperty(nameAgitationLevel);
+                        cachedPermanentProp = cachedArrayProp->structType->findProperty(namePermanent);
+                    } else {
+                        cachedNameProp = nullptr;
+                        cachedAgitationProp = nullptr;
+                        cachedPermanentProp = nullptr;
+                    }
+                }
+                UProperty* property = cachedArrayProp;
+                if (property && property->structType) {
+                    UProperty* nameProperty = cachedNameProp;
+                    UProperty* agitationProperty = cachedAgitationProp;
+                    UProperty* permanentProperty = cachedPermanentProp;
                     for (int32_t i = 0; i < property->arrayDim; i++) {
                         uint8_t* entry = pawn->data + property->offset + static_cast<size_t>(i) * property->elementSize();
                         float& agitation = *reinterpret_cast<float*>(entry + agitationProperty->offset);
@@ -1440,6 +1504,412 @@ namespace dx {
             }
         }
 
+        void nativePatrollingPickStartPoint(UObject* self, Frame& stack, void* result)
+        {
+            vm::finish(stack);
+            if (!World::current || !World::current->levelInfo) {
+                vm::ret<UObject*>(result, nullptr);
+                return;
+            }
+            UObject* navList = levelinfo::NavigationPointList(World::current->levelInfo);
+            for (UObject* nav = navList; nav; nav = navigationpoint::nextNavigationPoint(nav)) {
+                navigationpoint::visitedWeight(nav) = 0;
+            }
+
+            static UClass* patrolClass = nullptr;
+            static size_t nextPatrolOffset = 0;
+            static bool patrolResolved = false;
+            if (!patrolResolved) {
+                patrolClass = objects::findClass("Engine.PatrolPoint");
+                if (patrolClass) {
+                    static const Name nameNextPatrolPoint("NextPatrolPoint");
+                    if (UProperty* prop = patrolClass->findProperty(nameNextPatrolPoint)) {
+                        nextPatrolOffset = prop->offset;
+                    }
+                }
+                patrolResolved = true;
+            }
+
+            UObject* closestNav = nullptr;
+            float closestDistSq = 100000.0f * 100000.0f;
+            if (patrolClass && nextPatrolOffset != 0) {
+                const Name orderTag = scriptedpawn::OrderTag(self);
+                const Vector selfLoc = actor::Location(self);
+                for (UObject* nav = navList; nav; nav = navigationpoint::nextNavigationPoint(nav)) {
+                    if (nav->isA(patrolClass) && actor::Tag(nav) == orderTag) {
+                        UObject* curNav = nav;
+                        while (curNav && curNav->isA(patrolClass)) {
+                            if (navigationpoint::visitedWeight(curNav) != 0) {
+                                break;
+                            }
+                            const Vector diff = selfLoc - actor::Location(curNav);
+                            const float curDistSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
+                            if (!closestNav || curDistSq < closestDistSq) {
+                                closestNav = curNav;
+                                closestDistSq = curDistSq;
+                            }
+                            navigationpoint::visitedWeight(curNav) = 1;
+                            curNav = *reinterpret_cast<UObject**>(curNav->data + nextPatrolOffset);
+                        }
+                    }
+                }
+            }
+            vm::ret<UObject*>(result, closestNav);
+        }
+
+        void nativeLoudNoiseScore(UObject* self, Frame& stack, void* result)
+        {
+            UObject* receiver = vm::get<UObject*>(stack);
+            (void)receiver;
+            UObject* sender = vm::get<UObject*>(stack);
+            float score = vm::get<float>(stack);
+            vm::finish(stack);
+
+            UObject* pawnSender = (sender && isPawn(sender)) ? sender : (sender ? actor::Instigator(sender) : nullptr);
+            if (!pawnSender || !isValidEnemyHelper(self, pawnSender, true)) {
+                score = 0.0f;
+            }
+            vm::ret<float>(result, score);
+        }
+
+        void nativeCheckEnemyPresence(UObject* self, Frame& stack, void* result)
+        {
+            float deltaSeconds = vm::get<float>(stack);
+            bool bCheckPlayer = vm::getBool(stack);
+            bool bCheckOther = vm::getBool(stack);
+            vm::finish(stack);
+
+            bool bValid = false;
+            bool bCanSee = false;
+
+            if (scriptedpawn::bReactPresence(self) && scriptedpawn::bLookingForEnemy(self) && !scriptedpawn::bNoNegativeAlliances(self)) {
+                bool bCheck = !scriptedpawn::PotentialEnemyAlliance(self).none();
+                if (!bCheck) {
+                    const AllianceExLayout& layout = allianceExLayout(self);
+                    if (layout.valid) {
+                        const int32_t limit = std::min<int32_t>(16, layout.arrayDim);
+                        for (int32_t i = 0; i < limit; i++) {
+                            const uint8_t* entry = self->data + layout.offset + static_cast<size_t>(i) * layout.elemSize;
+                            const float level = *reinterpret_cast<const float*>(entry + layout.levelOffset);
+                            const float agitation = *reinterpret_cast<const float*>(entry + layout.agitationOffset);
+                            if (level < 0.0f || agitation >= 1.0f) {
+                                bCheck = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (bCheck) {
+                    bValid = true;
+                    scriptedpawn::CyclePeriod(self) += deltaSeconds;
+                    int32_t count = 0;
+                    int32_t checked = 0;
+                    const int32_t lastCycle = scriptedpawn::cycleIndex(self);
+                    UClass* pawnClass = engineClasses().pawn;
+                    if (World::current && pawnClass) {
+                        const size_t total = World::current->actors.size();
+                        size_t slot = (lastCycle >= 0 && static_cast<size_t>(lastCycle) < total) ? static_cast<size_t>(lastCycle) : 0;
+                        size_t limit = total;
+                        size_t scanned = 0;
+                        while (true) {
+                            UObject* candidate = nullptr;
+                            if (World::useCyclePawnIndex) {
+                                candidate = World::current->nextCycledActor(pawnClass, slot, limit, scanned);
+                                scriptedpawn::cycleIndex(self) = static_cast<int32_t>(slot);
+                            } else {
+                                while (scanned < limit) {
+                                    if (slot >= World::current->actors.size()) {
+                                        slot = 0;
+                                    }
+                                    UObject* a = World::current->actors[slot++];
+                                    scanned++;
+                                    if (a && !a->destroyed && a->isA(pawnClass)) {
+                                        candidate = a;
+                                        break;
+                                    }
+                                }
+                                scriptedpawn::cycleIndex(self) = static_cast<int32_t>(slot);
+                            }
+                            if (!candidate) {
+                                break;
+                            }
+
+                            bool bValidEnemy = isValidEnemyHelper(self, candidate, true);
+                            bool bPotentialEnemy = false;
+                            if (!bValidEnemy && scriptedpawn::PotentialEnemyTimer(self) > 0.0f) {
+                                if (scriptedpawn::PotentialEnemyAlliance(self) == pawn::Alliance(candidate)) {
+                                    bPotentialEnemy = true;
+                                }
+                            }
+                            if (bValidEnemy || bPotentialEnemy) {
+                                count++;
+                                const bool bPlayer = candidate->hasClassBit(CLS_PlayerPawn);
+                                if ((bPlayer && bCheckPlayer) || (!bPlayer && bCheckOther)) {
+                                    static const Name nameComputeVis("ComputeActorVisibility");
+                                    vm::Call visCall(self, nameComputeVis);
+                                    float actorVis = 0.0f;
+                                    if (visCall.valid()) {
+                                        visCall.obj(candidate).run();
+                                        if (visCall.returnValue()) {
+                                            actorVis = *reinterpret_cast<float*>(visCall.returnValue());
+                                        }
+                                    }
+                                    static const Name nameAICanSee("AICanSee");
+                                    vm::Call seeCall(self, nameAICanSee);
+                                    float visibility = 0.0f;
+                                    if (seeCall.valid()) {
+                                        seeCall.obj(candidate).f(actorVis).b(true).b(true).b(true).b(true).run();
+                                        if (seeCall.returnValue()) {
+                                            visibility = *reinterpret_cast<float*>(seeCall.returnValue());
+                                        }
+                                    }
+                                    if (visibility > 0.0f) {
+                                        if (bPotentialEnemy) {
+                                            static const Name nameIncAgit("IncreaseAgitation");
+                                            vm::Call agitCall(self, nameIncAgit);
+                                            if (agitCall.valid()) {
+                                                agitCall.obj(candidate).f(1.0f).run();
+                                            }
+                                            scriptedpawn::PotentialEnemyAlliance(self) = Name();
+                                            scriptedpawn::PotentialEnemyTimer(self) = 0.0f;
+                                            bValidEnemy = isValidEnemyHelper(self, candidate, true);
+                                        }
+                                        if (bValidEnemy) {
+                                            visibility += pawn::VisibilityThreshold(self);
+                                            const Vector diff = actor::Location(self) - actor::Location(candidate);
+                                            const float candidateDist = std::sqrt(diff.x * diff.x + diff.y * diff.y + diff.z * diff.z);
+                                            if (!scriptedpawn::CycleCandidate(self) || scriptedpawn::CycleDistance(self) > candidateDist) {
+                                                scriptedpawn::CycleCandidate(self) = candidate;
+                                                scriptedpawn::CycleDistance(self) = candidateDist;
+                                            }
+                                            if (!bPlayer) {
+                                                scriptedpawn::CycleCumulative(self) += 100000.0f;
+                                            } else {
+                                                scriptedpawn::CycleCumulative(self) += visibility;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (count >= 1) {
+                                    break;
+                                }
+                            }
+                            checked++;
+                            if (checked > 20) {
+                                break;
+                            }
+                        }
+                    }
+
+                    if (lastCycle >= scriptedpawn::cycleIndex(self)) {
+                        static const Name nameCheckCycle("CheckCycle");
+                        vm::Call cycleCall(self, nameCheckCycle);
+                        UObject* cycleEnemy = nullptr;
+                        if (cycleCall.valid()) {
+                            cycleCall.run();
+                            if (cycleCall.returnValue()) {
+                                cycleEnemy = *reinterpret_cast<UObject**>(cycleCall.returnValue());
+                            }
+                        }
+                        if (cycleEnemy) {
+                            static const Name nameSetDistressTimer("SetDistressTimer");
+                            vm::Call distressCall(self, nameSetDistressTimer);
+                            if (distressCall.valid()) {
+                                distressCall.run();
+                            }
+                            static const Name nameSetEnemy("SetEnemy");
+                            vm::Call enemyCall(self, nameSetEnemy);
+                            if (enemyCall.valid()) {
+                                enemyCall.obj(cycleEnemy).f(0.0f).b(true).run();
+                            }
+                            bCanSee = true;
+                        }
+                    }
+                } else {
+                    scriptedpawn::bNoNegativeAlliances(self) = 1;
+                }
+            }
+
+            static const Name nameSeeking("Seeking");
+            const bool surprised = (scriptedpawn::EnemyReadiness(self) > 0.0f) || (vm::stateName(self) == nameSeeking) || (scriptedpawn::bDistressed(self) != 0);
+            static const Name nameUpdateReaction("UpdateReactionLevel");
+            vm::Call reactionCall(self, nameUpdateReaction);
+            if (reactionCall.valid()) {
+                reactionCall.b(surprised).f(deltaSeconds).run();
+            }
+
+            if (!bValid) {
+                scriptedpawn::CycleCumulative(self) = 0.0f;
+                scriptedpawn::CyclePeriod(self) = 0.0f;
+                scriptedpawn::CycleCandidate(self) = nullptr;
+                scriptedpawn::CycleDistance(self) = 0.0f;
+                scriptedpawn::CycleTimer(self) = 0.0f;
+            }
+
+            vm::retBool(result, bCanSee);
+        }
+
+        void nativeDeusExDecorationTick(UObject* self, Frame& stack, void*)
+        {
+            float deltaTime = vm::get<float>(stack);
+            (void)deltaTime;
+            vm::finish(stack);
+            if (!World::current || !World::current->levelInfo) {
+                return;
+            }
+            UObject* levelInfo = World::current->levelInfo;
+
+            if (deusexdecoration::bFloating(self)) {
+                const float ang = 2.0f * 3.14159265f * levelinfo::TimeSeconds(levelInfo) / 4.0f;
+                Rotator rot = deusexdecoration::origRot(self);
+                rot.pitch += static_cast<int32_t>(std::sin(ang) * 512.0f);
+                rot.roll += static_cast<int32_t>(std::cos(ang) * 512.0f);
+                rot.yaw += static_cast<int32_t>(std::sin(ang) * 256.0f);
+                CheckResult hit;
+                World::current->moveActor(self, {}, rot, hit, false, false, false, false);
+            }
+
+            if (UObject* fly = deusexdecoration::flyGen(self)) {
+                const Vector loc = actor::Location(self);
+                const Rotator rot = actor::Rotation(self);
+                const Vector flyLoc = actor::Location(fly);
+                const Rotator flyRot = actor::Rotation(fly);
+                if (flyLoc.x != loc.x || flyLoc.y != loc.y || flyLoc.z != loc.z
+                    || flyRot.pitch != rot.pitch || flyRot.yaw != rot.yaw || flyRot.roll != rot.roll) {
+                    World::current->farMoveActor(fly, loc, false, false);
+                    CheckResult hit;
+                    World::current->moveActor(fly, {}, rot, hit, false, false, false, false);
+                }
+            }
+
+            if (actor::ConListItems(self)) {
+                if (UObject* player = World::current->player()) {
+                    static const Name nameStartConversation("StartConversation");
+                    vm::Call convCall(player, nameStartConversation);
+                    if (convCall.valid()) {
+                        convCall.obj(self).byte(3).run();
+                    }
+                }
+            }
+
+            if (levelinfo::NetMode(levelInfo) != 0) {
+                const Vector vel = actor::Velocity(self);
+                const float velSq = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
+                if (velSq > 0.0f && velSq < 25.0f) {
+                    actor::Velocity(self) = {};
+                }
+            }
+        }
+
+        void nativeDeusExMoverTick(UObject* self, Frame& stack, void*)
+        {
+            float deltaTime = vm::get<float>(stack);
+            vm::finish(stack);
+            deusexmover::TimeSinceReset(self) += deltaTime;
+            if (World::current && World::current->levelInfo && levelinfo::NetMode(World::current->levelInfo) != 0) {
+                if (!deusexmover::bPicking(self) && deusexmover::lockStrength(self) == 0.0f && !deusexmover::bLocked(self)) {
+                    if (deusexmover::TimeSinceReset(self) > deusexmover::TimeToReset(self)) {
+                        deusexmover::lockStrength(self) = deusexmover::initiallockStrength(self);
+                        deusexmover::TimeSinceReset(self) = 0.0f;
+                        if (deusexmover::lockStrength(self) > 0.0f) {
+                            static const Name nameDoClose("DoClose");
+                            vm::Call closeCall(self, nameDoClose);
+                            if (closeCall.valid()) {
+                                closeCall.run();
+                            }
+                            deusexmover::bLocked(self) = deusexmover::bInitialLocked(self);
+                        }
+                    }
+                }
+                if (deusexmover::bLocked(self) && mover::KeyNum(self) != 0) {
+                    static const Name nameDoClose("DoClose");
+                    vm::Call closeCall(self, nameDoClose);
+                    if (closeCall.valid()) {
+                        closeCall.run();
+                    }
+                }
+            }
+        }
+
+        void nativeShadowTick(UObject* self, Frame& stack, void*)
+        {
+            float deltaTime = vm::get<float>(stack);
+            (void)deltaTime;
+            vm::finish(stack);
+            if (!World::current || !self || !self->data) {
+                return;
+            }
+            UObject* owner = actor::Owner(self);
+            if (!owner || owner->destroyed) {
+                World::current->destroy(self);
+                return;
+            }
+
+            static size_t lastLocOff = 0;
+            static size_t bHasDecalOff = 0;
+            static UClass* shadowCls = nullptr;
+            if (shadowCls != self->cls) {
+                shadowCls = self->cls;
+                static const Name nameLastLocation("lastLocation");
+                static const Name nameBHasDecal("bHasDecal");
+                if (UProperty* p = shadowCls->findProperty(nameLastLocation)) {
+                    lastLocOff = p->offset;
+                }
+                if (UProperty* p = shadowCls->findProperty(nameBHasDecal)) {
+                    bHasDecalOff = p->offset;
+                }
+            }
+            if (lastLocOff == 0 || bHasDecalOff == 0 || !owner->data) {
+                return;
+            }
+
+            Vector& lastLoc = *reinterpret_cast<Vector*>(self->data + lastLocOff);
+            uint32_t& bHasDecal = *reinterpret_cast<uint32_t*>(self->data + bHasDecalOff);
+            const Vector ownerLoc = actor::Location(owner);
+            const Vector dLoc = ownerLoc - lastLoc;
+            if ((World::current->inStasis(owner) || (dLoc.x * dLoc.x + dLoc.y * dLoc.y + dLoc.z * dLoc.z) < 0.01f) && bHasDecal) {
+                return;
+            }
+
+            const bool recentlyDrewShadow = std::max(World::current->timeSeconds - actor::LastRenderTime(self), 0.0f) < 1.0f;
+            const bool recentlyDrewOwner = std::max(World::current->timeSeconds - actor::LastRenderTime(owner), 0.0f) < 1.0f;
+            bool doDraw = recentlyDrewShadow || recentlyDrewOwner;
+
+            if (bHasDecal) {
+                detachDecal(*World::current, self);
+                bHasDecal = 0;
+            }
+
+            if (engineClasses().deusExPlayer && owner->isA(engineClasses().deusExPlayer)) {
+                doDraw = true;
+            }
+            if (!doDraw) {
+                return;
+            }
+
+            lastLoc = ownerLoc;
+            const Vector endTrace { ownerLoc.x, ownerLoc.y, ownerLoc.z - 480.0f };
+            CheckResult hit;
+            if (World::current->lineCheck(hit, ownerLoc, endTrace, {}, self, TRACE_AllColliding | TRACE_OnlyProjActor) && hit.actor) {
+                const Vector diff = hit.location - ownerLoc;
+                const float dist = std::sqrt(diff.x * diff.x + diff.y * diff.y + diff.z * diff.z);
+                float drawScale = (actor::CollisionRadius(owner) / 15.0f) - ((dist - actor::CollisionHeight(owner)) / 130.0f);
+                if (engineClasses().scriptedPawn && owner->isA(engineClasses().scriptedPawn)) {
+                    drawScale *= scriptedpawn::ShadowScale(owner);
+                }
+                if (drawScale < 0.0f) {
+                    drawScale = 0.0f;
+                }
+                actor::DrawScale(self) = drawScale;
+                World::current->farMoveActor(self, hit.location, false, false);
+                CheckResult rotHit;
+                World::current->moveActor(self, {}, vectorRotation(hit.normal), rotHit, false, false, false, false);
+                attachDecal(*World::current, self, 32.0f, Vector { 0.1f, 0.1f, 0.0f });
+                bHasDecal = 1;
+            }
+        }
+
         void registerDeusExNatives()
         {
             vm::registerNative(2100, nativeConBindEvents);
@@ -1494,7 +1964,13 @@ namespace dx {
             vm::registerNative(3092, nativeNothing);
             vm::registerNative(3093, nativeGetSaveFreeSpace);
             vm::registerNative(3094, nativeGetSaveDirectorySize);
-            vm::registerScriptOverride("DeusExPlayer", "ViewFlash", nativeDeusExPlayerViewFlash);
+            vm::registerScriptOverride("DeusExPlayer", "ViewFlash", nativeDeusExPlayerViewFlash, 567, 0xdd8659ea89b9e19aULL);
+            vm::registerScriptOverride("ScriptedPawn.Patrolling", "PickStartPoint", nativePatrollingPickStartPoint, 355, 0xb45989be0204541aULL);
+            vm::registerScriptOverride("ScriptedPawn", "LoudNoiseScore", nativeLoudNoiseScore, 104, 0xb0c31d0b51d9b4ecULL);
+            vm::registerScriptOverride("ScriptedPawn", "CheckEnemyPresence", nativeCheckEnemyPresence, 897, 0x05f8f2c3416211b8ULL);
+            vm::registerScriptOverride("DeusExDecoration", "Tick", nativeDeusExDecorationTick, 380, 0x82ddef2e84061961ULL);
+            vm::registerScriptOverride("DeusExMover", "Tick", nativeDeusExMoverTick, 219, 0x37f52c05d193e9bbULL);
+            vm::registerScriptOverride("Shadow", "Tick", nativeShadowTick, 532, 0x5efdaa05af2f576aULL);
         }
     }
 }

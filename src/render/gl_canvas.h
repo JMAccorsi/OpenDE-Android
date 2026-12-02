@@ -14,6 +14,7 @@ namespace dx {
 
         void begin(int width, int height);
         void flush();
+        void getStats(int32_t& outBatches, int32_t& outVerts, int32_t& outSampler, int32_t& outScissor, int32_t& outTex, int32_t& outState) const;
 
         float width() const override;
         float height() const override;
@@ -34,9 +35,21 @@ namespace dx {
             int clipRect[4] = {};
             int32_t first = 0;
             int32_t count = 0;
+            int32_t headSpan = -1;
+            int32_t tailSpan = -1;
+            float minX = 0;
+            float minY = 0;
+            float maxX = 0;
+            float maxY = 0;
         };
 
-        void prepare(uint32_t texture, BlendStyle style, bool masked, bool smooth, uint32_t primitive);
+        struct QuadSpan {
+            int32_t first = 0;
+            int32_t count = 0;
+            int32_t next = -1;
+        };
+
+        void prepare(uint32_t texture, BlendStyle style, bool masked, bool smooth, uint32_t primitive, float minX, float minY, float maxX, float maxY);
 
         UberShader& shader;
         TextureCache& textures;
@@ -45,7 +58,16 @@ namespace dx {
         bool clipping = false;
         int clipRect[4] = {};
         std::vector<Batch> batches;
+        std::vector<QuadSpan> spans;
         std::vector<GLVertex> vertices;
+        std::vector<GLVertex> sortedVertices;
+        size_t activeBatchIndex = 0;
         uint32_t nearestSampler = 0;
+        int32_t statBatches = 0;
+        int32_t statVerts = 0;
+        int32_t statSamplerSwitches = 0;
+        int32_t statScissorSwitches = 0;
+        int32_t statTexSwitches = 0;
+        int32_t statStateSwitches = 0;
     };
 }

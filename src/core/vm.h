@@ -28,6 +28,9 @@ namespace dx {
         UObject* readObject();
         Name readName();
         void jump(uint16_t offset);
+
+    private:
+        void stepSlow(UObject* context, void* result, bool copyArray);
     };
 
     struct StateFrame : Frame {
@@ -51,7 +54,7 @@ namespace dx {
         NativeFunction findScriptOverride(UFunction* function);
         void registerNative(int32_t index, NativeFunction function);
         void registerNative(std::string_view className, std::string_view functionName, NativeFunction function);
-        void registerScriptOverride(std::string_view className, std::string_view functionName, NativeFunction function);
+        void registerScriptOverride(std::string_view className, std::string_view functionName, NativeFunction function, size_t expectedScriptSize = 0, uint64_t expectedScriptHash = 0);
         void callFunction(Frame& stack, UObject* context, UFunction* function, void* result);
         void execute(Frame& frame);
         UFunction* findFunction(UObject* object, Name functionName, bool global = false);
@@ -71,9 +74,17 @@ namespace dx {
         CriticalHandler setCriticalHandler(CriticalHandler handler);
         void critical(const Frame& frame, const std::string& message);
         void resetRunaway();
+        void invalidatePropertyCache();
         void fatal(const std::string& message);
         uint32_t assertionFailures();
+        void startProfile(int frames);
+        bool finishProfileFrame(std::string& outReport);
         inline bool skipNoopCalls = true;
+#ifdef __ANDROID__
+        inline bool fastPropertyStep = true;
+#else
+        inline bool fastPropertyStep = false;
+#endif
 
         template <typename T>
         T get(Frame& stack)

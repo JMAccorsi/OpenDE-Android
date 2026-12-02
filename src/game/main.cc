@@ -25,6 +25,12 @@
 #include "render/lighting.h"
 #include "render/scene_renderer.h"
 
+#ifdef OPENDE_PGO_GEN
+#include <cerrno>
+extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_set_filename(const char* Name);
+#endif
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <glad/gl.h>
@@ -42,7 +48,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -280,6 +289,7 @@ namespace {
 
         ~Game()
         {
+            audioWorker.wait();
             rumble.shutdown();
             gyroAim.shutdown();
             closeController();
@@ -1977,6 +1987,7 @@ namespace {
 
         void render(int width, int height)
         {
+            profHudMs = 0.0f;
             frameWidth = width;
             frameHeight = height;
             dx::extension::setViewportSize(static_cast<float>(width), static_cast<float>(height));
@@ -1984,11 +1995,19 @@ namespace {
                 renderer->setTime(world->timeSeconds);
             }
             renderer->setViewportTime(viewportTime);
-            renderer->beginFrame(width, height);
+            {
+                DX_TRACE_SCOPE("DX_RenderBeginFrame");
+                renderer->beginFrame(width, height);
+            }
             viewLocation = {};
             viewRotation = {};
             viewFov = 90;
-            if (world && world->calcView(viewLocation, viewRotation, viewFov)) {
+            bool hasView;
+            {
+                DX_TRACE_SCOPE("DX_RenderCalcView");
+                hasView = world && world->calcView(viewLocation, viewRotation, viewFov);
+            }
+            if (hasView) {
                 viewFov = displayFov(viewFov, width, height);
                 dx::UObject* player = world->player();
                 dx::UObject* viewActor = nullptr;
@@ -1996,29 +2015,35 @@ namespace {
                     viewActor = dx::playerpawn::ViewTarget(player) ? dx::playerpawn::ViewTarget(player) : player;
                 }
                 renderer->drawScene(world->level, world->actors, viewLocation, viewRotation, viewFov, viewActor);
+                DX_TRACE_SCOPE("DX_RenderScriptHUD");
                 float tHud0 = dx::profNowMs();
                 dx::UObject* canvasActor = canvas(width, height);
                 if (player && !player->destroyed) {
-                    dx::vm::Call(player, dx::Name("PreRender")).obj(canvasActor).run();
+                    static const dx::Name namePreRender("PreRender");
+                    static const dx::Name nameRenderOverlays("RenderOverlays");
+                    static const dx::Name namePostRenderFlash("PostRenderFlash");
+                    static const dx::Name namePostRender("PostRender");
+                    dx::vm::Call(player, namePreRender).obj(canvasActor).run();
                     if (viewActor) {
-                        dx::vm::Call(viewActor, dx::Name("RenderOverlays")).obj(canvasActor).run();
+                        dx::vm::Call(viewActor, nameRenderOverlays).obj(canvasActor).run();
                     }
-                    dx::vm::Call(player, dx::Name("PostRenderFlash")).obj(canvasActor).run();
+                    dx::vm::Call(player, namePostRenderFlash).obj(canvasActor).run();
                     if (player->data && player->hasClassBit(dx::CLS_PlayerPawn)) {
                         renderer->drawScreenFlash(dx::playerpawn::FlashScale(player), dx::playerpawn::FlashFog(player));
                     }
-                    dx::vm::Call(player, dx::Name("PostRender")).obj(canvasActor).run();
+                    dx::vm::Call(player, namePostRender).obj(canvasActor).run();
                     dx::UObject* console = scriptConsole();
                     if (console) {
                         dx::console::FrameX(console) = static_cast<float>(width);
                         dx::console::FrameY(console) = static_cast<float>(height);
-                        dx::vm::Call(console, dx::Name("PostRender")).obj(canvasActor).run();
+                        dx::vm::Call(console, namePostRender).obj(canvasActor).run();
                     }
                 }
                 profHudMs = dx::profNowMs() - tHud0;
             }
             float tOvl0 = dx::profNowMs();
             if (touchOverlay.isVisible() && world && world->player()) {
+                DX_TRACE_SCOPE("DX_RenderTouchContext");
                 game::TouchGameContext ctx {};
                 dx::UObject* player = world->player();
                 if (player && !player->destroyed && player->cls && player->data && dx::isPlayerPawn(player)) {
@@ -2244,17 +2269,20 @@ namespace {
             } else {
                 touchOverlay.setGameContext(game::TouchGameContext {});
             }
-            float kx = 0.0f;
-            float ky = 0.0f;
-            float kw = 0.0f;
-            float kh = 0.0f;
-            bool keypadOpen = dx::extension::keypadScreenRect(kx, ky, kw, kh);
-            touchOverlay.render(
-                renderer->canvas(),
-                dx::iequals(dx::config::language(), "ptb"),
-                dx::extension::wantsMouse() || dx::extension::isModalOpen(),
-                keypadOpen, kx, ky, kw, kh);
-            perfOverlay.render(renderer->canvas(), width, height);
+            {
+                DX_TRACE_SCOPE("DX_RenderOverlay");
+                float kx = 0.0f;
+                float ky = 0.0f;
+                float kw = 0.0f;
+                float kh = 0.0f;
+                bool keypadOpen = dx::extension::keypadScreenRect(kx, ky, kw, kh);
+                touchOverlay.render(
+                    renderer->canvas(),
+                    dx::iequals(dx::config::language(), "ptb"),
+                    dx::extension::wantsMouse() || dx::extension::isModalOpen(),
+                    keypadOpen, kx, ky, kw, kh);
+                perfOverlay.render(renderer->canvas(), width, height);
+            }
             float tCf0 = dx::profNowMs();
             renderer->endFrame();
             float tOvl1 = dx::profNowMs();
@@ -2375,6 +2403,7 @@ namespace {
                 benchLabel = label[0] ? label : "run";
                 benchSamples.clear();
                 benchSamples.reserve(static_cast<size_t>(benchFrames));
+                renderer->setBatchProfiling(true);
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "OpenDE_Bench: start label=%s warmup=%d frames=%d", benchLabel.c_str(), benchWarmup, benchFrames);
             } else if (verb == "opt") {
                 char key[32] = {};
@@ -2382,16 +2411,50 @@ namespace {
                 std::sscanf(rest.c_str(), "%31s %d", key, &value);
                 if (std::strcmp(key, "noop") == 0) {
                     dx::vm::skipNoopCalls = value != 0;
+                } else if (std::strcmp(key, "vmpropertystep") == 0) {
+                    dx::vm::fastPropertyStep = value != 0;
+                } else if (std::strcmp(key, "basedactorindex") == 0) {
+                    dx::World::useBasedActorIndex = value != 0;
+                } else if (std::strcmp(key, "basedactorreuse") == 0) {
+                    dx::World::reuseBasedActorIndex = value != 0;
+                } else if (std::strcmp(key, "cyclepawnindex") == 0) {
+                    dx::World::useCyclePawnIndex = value != 0;
+                } else if (std::strcmp(key, "uiminimalscale") == 0) {
+                    dx::extension::setSkipModalScaleAtMinimum(value != 0);
+                } else if (std::strcmp(key, "decalclip") == 0) {
+                    renderer->setDecalClipCache(value != 0);
+                } else if (std::strcmp(key, "mirrorworker") == 0) {
+                    renderer->setParallelMirrorActors(value != 0);
+                } else if (std::strcmp(key, "skyactorworker") == 0) {
+                    renderer->setParallelSkyActors(value != 0);
+                } else if (std::strcmp(key, "skylightscan") == 0) {
+                    renderer->setSkyActorsWithLights(value != 0);
+                } else if (std::strcmp(key, "movermirrorindex") == 0) {
+                    renderer->setMoverMirrorIndex(value != 0);
+                } else if (std::strcmp(key, "bspvisibilitycache") == 0) {
+                    renderer->setBspVisibilityCache(value != 0);
                 }
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "OpenDE_Bench: opt %s=%d", key, value);
             } else if (verb == "profdetail") {
                 if (world) {
                     world->profDetail = rest == "1";
                 }
+            } else if (verb == "vmprof") {
+                dx::vm::startProfile(std::clamp(std::atoi(rest.c_str()), 1, 600));
             } else if (verb == "perfhud") {
                 int modeVal = std::clamp(std::atoi(rest.c_str()), 0, 2);
                 dx::config::system().set(videoSection(), "PerformanceHUD", std::to_string(modeVal));
                 perfOverlay.setMode(static_cast<game::PerfOverlayMode>(modeVal));
+#ifdef OPENDE_PGO_GEN
+            } else if (verb == "pgodump") {
+#ifdef __ANDROID__
+                mkdir("/storage/emulated/0/OpenDE/pgo", 0775);
+#endif
+                __llvm_profile_set_filename("/storage/emulated/0/OpenDE/pgo/opende.profraw");
+                errno = 0;
+                int rc = __llvm_profile_write_file();
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "OpenDE_PGO: __llvm_profile_write_file=%d errno=%d", rc, errno);
+#endif
             } else if (verb == "gyro") {
                 char sub[32] = {};
                 int val = 0;
@@ -2622,10 +2685,16 @@ namespace {
             s.frame = ms(prevSwap, tSwap1);
             s.tick = ms(tTick0, tTick1);
             s.render = ms(tRender0, tRender1);
+            s.hud = profHudMs;
             s.swap = ms(tSwap0, tSwap1);
             s.sync = world->profSyncMs;
             s.actor = world->profActorMs;
             s.ai = world->profAiMs;
+            s.actorVm = world->profTickActorVmMs;
+            s.playerVm = world->profTickPlayerVmMs;
+            s.physics = world->profTickPhysMs;
+            s.basedBuilds = world->profBasedIndexBuilds;
+            s.basedReuses = world->profBasedIndexReuses;
             s.lgt = st.lightsMs;
             s.occ = st.occludeMs;
             s.sky = st.skyMs;
@@ -2633,7 +2702,18 @@ namespace {
             s.act = st.actorsMs;
             s.actC = st.actCandMs;
             s.actE = st.actEmitMs;
+            s.actVisibility = st.actVisibilityMs;
+            s.actMeshEmit = st.actMeshEmitMs;
+            s.actBrushEmit = st.actBrushEmitMs;
             s.actF = st.actFlushMs;
+            s.brushFlush = st.actBrushFlushMs;
+            s.decalFlush = st.actDecalFlushMs;
+            s.meshFlush = st.actMeshFlush;
+            s.mirrors = st.mirrorsMs;
+            s.moverMirrors = st.moverMirrorsMs;
+            s.mirrorOcclusion = st.mirrorOcclusionMs;
+            s.mirrorScene = st.mirrorSceneMs;
+            s.mirrorViews = st.mirrorViews;
             s.ssao = st.ssaoMs;
             s.fxaa = st.fxaaMs;
             s.ticked = world->profTickedCount;
@@ -2648,17 +2728,34 @@ namespace {
                 return;
             }
             benchWarmup = -1;
+            renderer->setBatchProfiling(false);
             const size_t n = benchSamples.size();
             std::vector<float> frames;
             frames.reserve(n);
             BenchSample sum {};
-            double ticked = 0, vmCalls = 0, actN = 0, actB = 0, dc = 0, tri = 0, lmUp = 0;
+            double ticked = 0, vmCalls = 0, actN = 0, actB = 0, dc = 0, tri = 0, lmUp = 0, mirrorViews = 0;
             for (const BenchSample& b : benchSamples) {
                 frames.push_back(b.frame);
                 sum.frame += b.frame; sum.tick += b.tick; sum.render += b.render; sum.swap += b.swap;
+                sum.hud += b.hud;
                 sum.sync += b.sync; sum.actor += b.actor; sum.ai += b.ai;
+                sum.actorVm += b.actorVm; sum.playerVm += b.playerVm; sum.physics += b.physics;
+                sum.basedBuilds += b.basedBuilds; sum.basedReuses += b.basedReuses;
                 sum.lgt += b.lgt; sum.occ += b.occ; sum.sky += b.sky; sum.bsp += b.bsp;
                 sum.act += b.act; sum.actC += b.actC; sum.actE += b.actE; sum.actF += b.actF;
+                sum.actVisibility += b.actVisibility;
+                sum.actMeshEmit += b.actMeshEmit;
+                sum.actBrushEmit += b.actBrushEmit;
+                sum.brushFlush += b.brushFlush;
+                sum.decalFlush += b.decalFlush;
+                sum.meshFlush.prepareMs += b.meshFlush.prepareMs;
+                sum.meshFlush.uploadMs += b.meshFlush.uploadMs;
+                sum.meshFlush.submitMs += b.meshFlush.submitMs;
+                sum.mirrors += b.mirrors;
+                sum.moverMirrors += b.moverMirrors;
+                sum.mirrorOcclusion += b.mirrorOcclusion;
+                sum.mirrorScene += b.mirrorScene;
+                mirrorViews += b.mirrorViews;
                 sum.ssao += b.ssao; sum.fxaa += b.fxaa;
                 ticked += b.ticked; vmCalls += b.vmCalls; actN += b.actN; actB += b.actB;
                 dc += b.dc; tri += b.tri; lmUp += b.lmUp;
@@ -2668,16 +2765,29 @@ namespace {
             const double inv = 1.0 / static_cast<double>(n);
             const double mean = static_cast<double>(sum.frame) * inv;
             char line[1024];
-            std::snprintf(line, sizeof(line),
-                "label=%s n=%zu fps=%.2f frame[mean=%.2f p50=%.2f p95=%.2f p99=%.2f max=%.2f] tick=%.2f[sync=%.2f actor=%.2f ai=%.2f ticked=%.0f vm=%.0f] render=%.2f[lgt=%.2f occ=%.2f sky=%.2f bsp=%.2f act=%.2f c=%.2f e=%.2f f=%.2f ssao=%.2f fxaa=%.2f actors=%.1f batches=%.1f dc=%.0f tri=%.0f lmUp=%.1f] swap=%.2f",
+            const int length = std::snprintf(line, sizeof(line),
+                "label=%s n=%zu fps=%.2f frame[mean=%.2f p50=%.2f p95=%.2f p99=%.2f max=%.2f] tick=%.2f[sync=%.2f actor=%.2f ai=%.2f ticked=%.0f vm=%.0f] render=%.2f[lgt=%.2f occ=%.2f sky=%.2f bsp=%.2f act=%.2f c=%.2f e=%.2f f=%.2f ssao=%.2f fxaa=%.2f actors=%.1f batches=%.1f dc=%.0f tri=%.0f lmUp=%.1f hud=%.3f] swap=%.2f flush[brush=%.2f decal=%.2f meshPrepare=%.2f meshUpload=%.2f meshSubmit=%.2f] mirrors[total=%.2f occ=%.2f scene=%.2f views=%.1f moverCollect=%.2f] emit[visibility=%.3f mesh=%.3f brush=%.3f] based[builds=%.2f reuses=%.2f]",
                 benchLabel.c_str(), n, 1000.0 / mean, mean, pct(0.50), pct(0.95), pct(0.99), static_cast<double>(frames.back()),
                 static_cast<double>(sum.tick) * inv, static_cast<double>(sum.sync) * inv, static_cast<double>(sum.actor) * inv, static_cast<double>(sum.ai) * inv, ticked * inv, vmCalls * inv,
                 static_cast<double>(sum.render) * inv, static_cast<double>(sum.lgt) * inv, static_cast<double>(sum.occ) * inv, static_cast<double>(sum.sky) * inv, static_cast<double>(sum.bsp) * inv,
                 static_cast<double>(sum.act) * inv, static_cast<double>(sum.actC) * inv, static_cast<double>(sum.actE) * inv, static_cast<double>(sum.actF) * inv,
                 static_cast<double>(sum.ssao) * inv, static_cast<double>(sum.fxaa) * inv,
-                actN * inv, actB * inv, dc * inv, tri * inv, lmUp * inv,
-                static_cast<double>(sum.swap) * inv);
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "OpenDE_Bench: %s", line);
+                actN * inv, actB * inv, dc * inv, tri * inv, lmUp * inv, sum.hud * inv,
+                static_cast<double>(sum.swap) * inv,
+                sum.brushFlush * inv, sum.decalFlush * inv,
+                sum.meshFlush.prepareMs * inv, sum.meshFlush.uploadMs * inv, sum.meshFlush.submitMs * inv,
+                sum.mirrors * inv, sum.mirrorOcclusion * inv, sum.mirrorScene * inv, mirrorViews * inv,
+                sum.moverMirrors * inv, sum.actVisibility * inv, sum.actMeshEmit * inv, sum.actBrushEmit * inv,
+                sum.basedBuilds * inv, sum.basedReuses * inv);
+            if (world->profDetail && length >= 0 && static_cast<size_t>(length) < sizeof(line)) {
+                std::snprintf(line + length, sizeof(line) - static_cast<size_t>(length),
+                    " tickDetail[actorVm=%.3f playerVm=%.3f physics=%.3f]",
+                    sum.actorVm * inv, sum.playerVm * inv, sum.physics * inv);
+            }
+            const auto& canvasSt = renderer->stats();
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "OpenDE_Bench: %s canvas[b=%d v=%d samp=%d scis=%d tex=%d st=%d]",
+                line, canvasSt.canvasBatches, canvasSt.canvasVerts, canvasSt.canvasSamplerSwitches,
+                canvasSt.canvasScissorSwitches, canvasSt.canvasTexSwitches, canvasSt.canvasStateSwitches);
 #ifdef __ANDROID__
             if (std::FILE* out = std::fopen("/storage/emulated/0/OpenDE/bench_results.txt", "ab")) {
                 std::fprintf(out, "%s\n", line);
@@ -2748,6 +2858,9 @@ namespace {
             {
                 DX_TRACE_SCOPE("DX_Tick");
                 if (world && !touchOverlay.isEditorOpen()) {
+                    if (renderer) {
+                        renderer->beginAsyncProcedural(viewportTime);
+                    }
                     world->tick(delta);
                 }
                 dx::deusex::flushPendingLocalization(world.get());
@@ -2767,10 +2880,14 @@ namespace {
 #endif
                 dx::UObject* console = scriptConsole();
                 if (console) {
-                    dx::vm::Call(console, dx::Name("Tick")).f(delta).run();
+                    static const dx::Name nameConsoleTick("Tick");
+                    dx::vm::Call(console, nameConsoleTick).f(delta).run();
                     int consoleHeight = 0;
                     SDL_GetWindowSizeInPixels(window, nullptr, &consoleHeight);
                     dx::console::ConsoleLines(console) = static_cast<int32_t>(std::min(dx::console::ConsolePos(console) * static_cast<float>(consoleHeight), static_cast<float>(consoleHeight)));
+                }
+                if (renderer) {
+                    renderer->waitAsyncProcedural();
                 }
                 handleTravel();
                 bool rumbleGameplay = !gui && !inBackground && world && !world->paused && !touchOverlay.isEditorOpen();
@@ -2785,10 +2902,10 @@ namespace {
             {
                 DX_TRACE_SCOPE("DX_Render");
                 render(width, height);
+                DX_TRACE_SCOPE("DX_RenderBrightness");
                 renderer->applyBrightness(cachedBrightness);
             }
             uint64_t tRender1 = SDL_GetPerformanceCounter();
-            dx::audio::update(viewLocation, viewRotation, delta);
             if (!pendingShot.empty()) {
                 std::vector<uint8_t> pixels;
                 int shotWidth = 0;
@@ -2800,6 +2917,12 @@ namespace {
             frame++;
 #ifdef __ANDROID__
             pollAndroidDebugBridge(delta);
+            {
+                std::string vmReport;
+                if (dx::vm::finishProfileFrame(vmReport)) {
+                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "OpenDE_VMProf:\n%s", vmReport.c_str());
+                }
+            }
 #endif
             for (const auto& [actionFrame, action] : options.actions) {
                 if (actionFrame == frame) {
@@ -2816,12 +2939,23 @@ namespace {
                 }
                 running = false;
             }
+            const dx::Vector audioLoc = viewLocation;
+            const dx::Rotator audioRot = viewRotation;
+            const float audioDelta = delta;
+            dx::World* syncWorld = (world && world->levelInfo && !world->paused) ? world.get() : nullptr;
+            audioWorker.run([audioLoc, audioRot, audioDelta, syncWorld]() {
+                dx::audio::update(audioLoc, audioRot, audioDelta);
+                if (syncWorld) {
+                    syncWorld->preSyncCollisionHash();
+                }
+            });
             uint64_t tSwap0 = SDL_GetPerformanceCounter();
             {
                 DX_TRACE_SCOPE("DX_Swap");
                 SDL_GL_SwapWindow(window);
             }
             uint64_t tSwap1 = SDL_GetPerformanceCounter();
+            audioWorker.wait();
             auto ema = [](float prev, float sample) { return prev <= 0.001f ? sample : (prev * 0.9f + sample * 0.1f); };
             profTickMs = ema(profTickMs, static_cast<float>(static_cast<double>(tTick1 - tTick0) / perfFreqMs));
             profRenderMs = ema(profRenderMs, static_cast<float>(static_cast<double>(tRender1 - tRender0) / perfFreqMs));
@@ -2926,7 +3060,14 @@ namespace {
         dx::UObject* canvasObject = nullptr;
         struct BenchSample {
             float frame, tick, render, swap, sync, actor, ai, lgt, occ, sky, bsp, act, actC, actE, actF, ssao, fxaa;
-            int ticked, vmCalls, actN, actB, dc, tri, lmUp;
+            float hud;
+            float actorVm, playerVm, physics;
+            int basedBuilds, basedReuses;
+            float actVisibility, actMeshEmit, actBrushEmit;
+            float brushFlush, decalFlush;
+            float mirrors, moverMirrors, mirrorOcclusion, mirrorScene;
+            dx::BatchFlushStats meshFlush;
+            int ticked, vmCalls, actN, actB, dc, tri, lmUp, mirrorViews;
         };
         int benchWarmup = -1;
         long long lastDebugCmdStamp = 0;
@@ -2986,6 +3127,69 @@ namespace {
         float profOvlCfMs = 0.0f;
         float profSwapMs = 0.0f;
         std::unordered_map<dx::UClass*, std::pair<float, float>> basePlayerSpeeds;
+
+        struct AudioWorker {
+            std::thread thread;
+            std::mutex mutex;
+            std::condition_variable cv;
+            std::function<void()> task;
+            bool busy = false;
+            bool stop = false;
+
+            AudioWorker()
+            {
+                thread = std::thread([this]() {
+                    while (true) {
+                        std::function<void()> fn;
+                        {
+                            std::unique_lock<std::mutex> lock(mutex);
+                            cv.wait(lock, [this]() { return stop || busy; });
+                            if (stop && !busy) {
+                                return;
+                            }
+                            fn = std::move(task);
+                        }
+                        if (fn) {
+                            fn();
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            task = nullptr;
+                            busy = false;
+                        }
+                        cv.notify_all();
+                    }
+                });
+            }
+
+            ~AudioWorker()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    stop = true;
+                }
+                cv.notify_all();
+                if (thread.joinable()) {
+                    thread.join();
+                }
+            }
+
+            void run(std::function<void()> fn)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    task = std::move(fn);
+                    busy = true;
+                }
+                cv.notify_one();
+            }
+
+            void wait()
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [this]() { return !busy; });
+            }
+        } audioWorker;
     };
 }
 
@@ -3136,6 +3340,9 @@ int main(int argc, char** argv)
     if (returnToLauncher && result == 0) {
         callOpenDEActivityVoidMethod("restartToLauncher");
     }
+#endif
+#ifdef OPENDE_PGO_GEN
+    __llvm_profile_write_file();
 #endif
     SDL_Quit();
     return result;

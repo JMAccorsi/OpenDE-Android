@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace dx {
     GLCanvas::GLCanvas(UberShader& shaderRef, TextureCache& textureRef)
@@ -16,7 +17,9 @@ namespace dx {
         glSamplerParameteri(nearestSampler, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glSamplerParameteri(nearestSampler, GL_TEXTURE_WRAP_T, GL_REPEAT);
         batches.reserve(256);
+        spans.reserve(512);
         vertices.reserve(4096);
+        sortedVertices.reserve(4096);
     }
 
     GLCanvas::~GLCanvas()
@@ -30,7 +33,25 @@ namespace dx {
         viewHeight = std::max(h, 1);
         vertices.clear();
         batches.clear();
+        spans.clear();
+        activeBatchIndex = 0;
         clipping = false;
+        statBatches = 0;
+        statVerts = 0;
+        statSamplerSwitches = 0;
+        statScissorSwitches = 0;
+        statTexSwitches = 0;
+        statStateSwitches = 0;
+    }
+
+    void GLCanvas::getStats(int32_t& outBatches, int32_t& outVerts, int32_t& outSampler, int32_t& outScissor, int32_t& outTex, int32_t& outState) const
+    {
+        outBatches = statBatches;
+        outVerts = statVerts;
+        outSampler = statSamplerSwitches;
+        outScissor = statScissorSwitches;
+        outTex = statTexSwitches;
+        outState = statStateSwitches;
     }
 
     float GLCanvas::width() const
@@ -48,10 +69,32 @@ namespace dx {
         if (vertices.empty() || batches.empty()) {
             vertices.clear();
             batches.clear();
+            spans.clear();
+            activeBatchIndex = 0;
             return;
         }
         shader.use();
-        shader.upload(vertices);
+        const bool needReorder = spans.size() > batches.size();
+        if (needReorder) {
+            sortedVertices.resize(vertices.size());
+            GLVertex* dst = sortedVertices.data();
+            int32_t cursor = 0;
+            for (Batch& batch : batches) {
+                batch.first = cursor;
+                int32_t spanIdx = batch.headSpan;
+                while (spanIdx >= 0) {
+                    const QuadSpan& sp = spans[static_cast<size_t>(spanIdx)];
+                    if (sp.count > 0) {
+                        std::memcpy(dst + cursor, vertices.data() + sp.first, static_cast<size_t>(sp.count) * sizeof(GLVertex));
+                        cursor += sp.count;
+                    }
+                    spanIdx = sp.next;
+                }
+            }
+            shader.upload(sortedVertices);
+        } else {
+            shader.upload(vertices);
+        }
         shader.setViewProj(orthoMatrix(static_cast<float>(viewWidth), static_cast<float>(viewHeight)));
         shader.setPan(0, 0);
         shader.setScale(1, 1);
@@ -66,34 +109,47 @@ namespace dx {
         bool hasScissorRect = false;
         int lastClipRect[4] = {};
         uint32_t activeSampler = 0;
+        bool hasBatchState = false;
+        int32_t lastFlags = 0;
+        BlendMode lastMode = BlendMode::Opaque;
+        uint32_t lastTexture = 0;
 
         for (const Batch& batch : batches) {
             if (batch.count <= 0) {
                 continue;
             }
+            statBatches++;
+            statVerts += batch.count;
             if (batch.clipping) {
                 if (!scissorKnown || !scissorActive) {
                     glEnable(GL_SCISSOR_TEST);
                     scissorActive = true;
                     scissorKnown = true;
+                    statScissorSwitches++;
                 }
                 if (!hasScissorRect || !std::equal(batch.clipRect, batch.clipRect + 4, lastClipRect)) {
                     glScissor(batch.clipRect[0], viewHeight - batch.clipRect[1] - batch.clipRect[3], batch.clipRect[2], batch.clipRect[3]);
                     std::copy(batch.clipRect, batch.clipRect + 4, lastClipRect);
                     hasScissorRect = true;
+                    statScissorSwitches++;
                 }
             } else if (!scissorKnown || scissorActive) {
                 glDisable(GL_SCISSOR_TEST);
                 scissorActive = false;
                 scissorKnown = true;
+                statScissorSwitches++;
             }
 
             int32_t flags = SHADER_Textured;
             BlendMode mode = BlendMode::Alpha;
             switch (batch.style) {
             case BlendStyle::Masked:
-                flags |= SHADER_AlphaTest;
-                mode = BlendMode::Masked;
+                if (batch.smooth) {
+                    flags |= SHADER_AlphaTest;
+                    mode = BlendMode::Masked;
+                } else {
+                    mode = BlendMode::Alpha;
+                }
                 break;
             case BlendStyle::Translucent:
                 mode = BlendMode::Translucent;
@@ -106,9 +162,15 @@ namespace dx {
                 break;
             case BlendStyle::None:
             case BlendStyle::Normal:
-                mode = batch.masked ? BlendMode::Masked : (batch.texture == whiteTex ? BlendMode::Alpha : BlendMode::Opaque);
                 if (batch.masked) {
-                    flags |= SHADER_AlphaTest;
+                    if (batch.smooth) {
+                        flags |= SHADER_AlphaTest;
+                        mode = BlendMode::Masked;
+                    } else {
+                        mode = BlendMode::Alpha;
+                    }
+                } else {
+                    mode = (batch.texture == whiteTex ? BlendMode::Alpha : BlendMode::Opaque);
                 }
                 break;
             }
@@ -117,11 +179,25 @@ namespace dx {
             if (wantedSampler != activeSampler) {
                 glBindSampler(0, wantedSampler);
                 activeSampler = wantedSampler;
+                statSamplerSwitches++;
             }
 
-            shader.setFlags(flags);
-            shader.setBlend(mode);
-            shader.bindTexture(batch.texture);
+            if (!hasBatchState || flags != lastFlags) {
+                shader.setFlags(flags);
+                lastFlags = flags;
+                statStateSwitches++;
+            }
+            if (!hasBatchState || mode != lastMode) {
+                shader.setBlend(mode);
+                lastMode = mode;
+                statStateSwitches++;
+            }
+            if (!hasBatchState || batch.texture != lastTexture) {
+                shader.bindTexture(batch.texture);
+                lastTexture = batch.texture;
+                statTexSwitches++;
+            }
+            hasBatchState = true;
             shader.drawRange(batch.first, batch.count, batch.primitive);
         }
 
@@ -134,6 +210,8 @@ namespace dx {
         shader.setBlend(BlendMode::Opaque);
         vertices.clear();
         batches.clear();
+        spans.clear();
+        activeBatchIndex = 0;
     }
 
     void GLCanvas::setClip(float x, float y, float w, float h)
@@ -141,6 +219,10 @@ namespace dx {
         int rect[4] = { static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)), static_cast<int>(std::ceil(w)), static_cast<int>(std::ceil(h)) };
         rect[2] = std::max(rect[2], 0);
         rect[3] = std::max(rect[3], 0);
+        if (rect[0] <= 0 && rect[1] <= 0 && rect[0] + rect[2] >= viewWidth && rect[1] + rect[3] >= viewHeight) {
+            clipping = false;
+            return;
+        }
         clipping = true;
         std::copy(rect, rect + 4, clipRect);
     }
@@ -150,27 +232,73 @@ namespace dx {
         clipping = false;
     }
 
-    void GLCanvas::prepare(uint32_t texture, BlendStyle style, bool masked, bool smooth, uint32_t primitive)
+    void GLCanvas::prepare(uint32_t texture, BlendStyle style, bool masked, bool smooth, uint32_t primitive, float minX, float minY, float maxX, float maxY)
     {
-        if (!batches.empty()) {
-            const Batch& last = batches.back();
-            bool sameClip = last.clipping == clipping && (!clipping || std::equal(last.clipRect, last.clipRect + 4, clipRect));
-            if (sameClip && last.texture == texture && last.style == style && last.masked == masked && last.smooth == smooth && last.primitive == primitive) {
-                return;
+        if (texture == textures.white()) {
+            smooth = false;
+            masked = false;
+        } else if (!smooth && masked && (style == BlendStyle::None || style == BlendStyle::Normal)) {
+            style = BlendStyle::Masked;
+        }
+        bool effectiveClip = clipping;
+        if (clipping) {
+            const float cx0 = static_cast<float>(clipRect[0]);
+            const float cy0 = static_cast<float>(clipRect[1]);
+            const float cx1 = cx0 + static_cast<float>(clipRect[2]);
+            const float cy1 = cy0 + static_cast<float>(clipRect[3]);
+            if (minX >= cx0 && minY >= cy0 && maxX <= cx1 && maxY <= cy1) {
+                effectiveClip = false;
+            } else {
+                minX = std::max(minX, cx0);
+                minY = std::max(minY, cy0);
+                maxX = std::min(maxX, cx1);
+                maxY = std::min(maxY, cy1);
             }
         }
+        const int32_t curVert = static_cast<int32_t>(vertices.size());
+        for (int32_t k = static_cast<int32_t>(batches.size()) - 1; k >= 0; --k) {
+            Batch& cand = batches[static_cast<size_t>(k)];
+            const bool sameClip = cand.clipping == effectiveClip && (!effectiveClip || std::equal(cand.clipRect, cand.clipRect + 4, clipRect));
+            if (sameClip && cand.texture == texture && cand.style == style && cand.masked == masked && cand.smooth == smooth && cand.primitive == primitive) {
+                cand.minX = std::min(cand.minX, minX);
+                cand.minY = std::min(cand.minY, minY);
+                cand.maxX = std::max(cand.maxX, maxX);
+                cand.maxY = std::max(cand.maxY, maxY);
+                QuadSpan& tail = spans[static_cast<size_t>(cand.tailSpan)];
+                if (tail.first + tail.count != curVert) {
+                    const int32_t newSpan = static_cast<int32_t>(spans.size());
+                    spans.push_back({ curVert, 0, -1 });
+                    spans[static_cast<size_t>(cand.tailSpan)].next = newSpan;
+                    cand.tailSpan = newSpan;
+                }
+                activeBatchIndex = static_cast<size_t>(k);
+                return;
+            }
+            if (minX < cand.maxX && maxX > cand.minX && minY < cand.maxY && maxY > cand.minY) {
+                break;
+            }
+        }
+        const int32_t newSpan = static_cast<int32_t>(spans.size());
+        spans.push_back({ curVert, 0, -1 });
         Batch batch;
         batch.texture = texture;
         batch.style = style;
         batch.masked = masked;
         batch.smooth = smooth;
         batch.primitive = primitive;
-        batch.clipping = clipping;
-        if (clipping) {
+        batch.clipping = effectiveClip;
+        if (effectiveClip) {
             std::copy(clipRect, clipRect + 4, batch.clipRect);
         }
-        batch.first = static_cast<int32_t>(vertices.size());
+        batch.first = curVert;
         batch.count = 0;
+        batch.headSpan = newSpan;
+        batch.tailSpan = newSpan;
+        batch.minX = minX;
+        batch.minY = minY;
+        batch.maxX = maxX;
+        batch.maxY = maxY;
+        activeBatchIndex = batches.size();
         batches.push_back(batch);
     }
 
@@ -194,7 +322,11 @@ namespace dx {
             texHeight = static_cast<float>(info->height);
             masked = info->masked;
         }
-        prepare(id, style, masked, smooth, GL_TRIANGLES);
+        const float minX = std::min(x, x + w) - 0.5f;
+        const float minY = std::min(y, y + h) - 0.5f;
+        const float maxX = std::max(x, x + w) + 0.5f;
+        const float maxY = std::max(y, y + h) + 0.5f;
+        prepare(id, style, masked, smooth, GL_TRIANGLES, minX, minY, maxX, maxY);
         if (style == BlendStyle::Modulated) {
             color = { 1, 1, 1, 1 };
         }
@@ -217,13 +349,17 @@ namespace dx {
         GLVertex v01 = v00;
         v01.y = y + h;
         v01.v = v1;
-        vertices.push_back(v00);
-        vertices.push_back(v10);
-        vertices.push_back(v11);
-        vertices.push_back(v00);
-        vertices.push_back(v11);
-        vertices.push_back(v01);
-        batches.back().count += 6;
+        const size_t base = vertices.size();
+        vertices.resize(base + 6);
+        vertices[base + 0] = v00;
+        vertices[base + 1] = v10;
+        vertices[base + 2] = v11;
+        vertices[base + 3] = v00;
+        vertices[base + 4] = v11;
+        vertices[base + 5] = v01;
+        Batch& b = batches[activeBatchIndex];
+        b.count += 6;
+        spans[static_cast<size_t>(b.tailSpan)].count += 6;
     }
 
     void GLCanvas::drawRect(float x, float y, float w, float h, LinearColor color, BlendStyle style)
@@ -232,7 +368,11 @@ namespace dx {
             return;
         }
         BlendStyle resolved = style == BlendStyle::Masked ? BlendStyle::Normal : style;
-        prepare(textures.white(), resolved, false, false, GL_TRIANGLES);
+        const float minX = std::min(x, x + w) - 0.5f;
+        const float minY = std::min(y, y + h) - 0.5f;
+        const float maxX = std::max(x, x + w) + 0.5f;
+        const float maxY = std::max(y, y + h) + 0.5f;
+        prepare(textures.white(), resolved, false, false, GL_TRIANGLES, minX, minY, maxX, maxY);
         if (resolved == BlendStyle::Modulated) {
             color = { 1, 1, 1, 1 };
         }
@@ -251,18 +391,26 @@ namespace dx {
         GLVertex v01 = v00;
         v01.y = y + h;
         v01.v = 1.0f;
-        vertices.push_back(v00);
-        vertices.push_back(v10);
-        vertices.push_back(v11);
-        vertices.push_back(v00);
-        vertices.push_back(v11);
-        vertices.push_back(v01);
-        batches.back().count += 6;
+        const size_t base = vertices.size();
+        vertices.resize(base + 6);
+        vertices[base + 0] = v00;
+        vertices[base + 1] = v10;
+        vertices[base + 2] = v11;
+        vertices[base + 3] = v00;
+        vertices[base + 4] = v11;
+        vertices[base + 5] = v01;
+        Batch& b = batches[activeBatchIndex];
+        b.count += 6;
+        spans[static_cast<size_t>(b.tailSpan)].count += 6;
     }
 
     void GLCanvas::drawLine(float x1, float y1, float x2, float y2, LinearColor color)
     {
-        prepare(textures.white(), BlendStyle::Normal, false, true, GL_LINES);
+        const float minX = std::min(x1, x2) - 1.0f;
+        const float minY = std::min(y1, y2) - 1.0f;
+        const float maxX = std::max(x1, x2) + 1.0f;
+        const float maxY = std::max(y1, y2) + 1.0f;
+        prepare(textures.white(), BlendStyle::Normal, false, true, GL_LINES, minX, minY, maxX, maxY);
         GLVertex a;
         a.x = x1 + 0.5f;
         a.y = y1 + 0.5f;
@@ -272,6 +420,8 @@ namespace dx {
         b.y = y2 + 0.5f;
         vertices.push_back(a);
         vertices.push_back(b);
-        batches.back().count += 2;
+        Batch& batch = batches[activeBatchIndex];
+        batch.count += 2;
+        spans[static_cast<size_t>(batch.tailSpan)].count += 2;
     }
 }

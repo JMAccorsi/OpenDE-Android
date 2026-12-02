@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -16,6 +17,9 @@ namespace dx {
         int32_t surf = -1;
         std::array<Vector, 4> vertices;
         std::vector<int32_t> nodes;
+        // Render clipping is fixed for the attached piece and its BSP nodes.
+        // An empty polygon means the node was tested and produces no triangles.
+        std::vector<std::optional<std::vector<Vector>>> clippedNodes;
     };
 
     struct DecalRegistry {

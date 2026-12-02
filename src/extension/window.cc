@@ -179,12 +179,25 @@ namespace dx::extension {
         return std::min(state().viewportHeight, state().viewportWidth * 0.75f);
     }
 
+    namespace {
+        bool skipModalScaleAtMinimum = true;
+    }
+
+    void setSkipModalScaleAtMinimum(bool enabled)
+    {
+        skipModalScaleAtMinimum = enabled;
+    }
+
     float virtualScale()
     {
 #ifdef __ANDROID__
         float baseScale = state().uiScale > 0.0f
             ? state().uiScale
             : std::max(1.0f, std::floor((fittedHeight() / 480.0f) * 4.0f) / 4.0f);
+        // The modal fit scale is always at least one.
+        if (skipModalScaleAtMinimum && baseScale <= 1.0f) {
+            return baseScale;
+        }
         if (URootWindow* rootWin = state().root; rootWin && !rootWin->destroyed) {
             if (UWindow* modal = rootWin->topModal(); modal && modal != rootWin && !modal->destroyed) {
                 auto maxModalClientHeight = [](auto& self, UWindow* modalWin, int depth) -> int32_t {
@@ -740,7 +753,9 @@ namespace dx::extension {
             configurationChanged();
         }
 
-        for (UWindow* child = firstChild(); child; child = child->nextSibling()) {
+        UWindow* child = firstChild();
+        while (child) {
+            UWindow* following = child->nextSibling();
             bool needsQuery = window::bNeedsQuery(child) != 0;
             window::bNeedsQuery(child) = 0;
             if (needsQuery || ((reconfigured || child->firstDraw) && !window::bConfigured(child))) {
@@ -759,11 +774,6 @@ namespace dx::extension {
                     window::bNeedsReconfigure(child) = 1;
                 }
             }
-        }
-
-        UWindow* child = firstChild();
-        while (child) {
-            UWindow* following = child->nextSibling();
             child->updateLayout();
             child = following;
         }

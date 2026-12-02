@@ -213,7 +213,8 @@ namespace dx {
                 return;
             }
             if (callback.none()) {
-                callback = Name("AIEvent");
+                static const Name nameAIEvent("AIEvent");
+                callback = nameAIEvent;
             }
             UFunction* function = vm::findFunction(self, callback);
             if (!function) {
@@ -395,22 +396,44 @@ namespace dx {
         if (actor::bUnlit(self)) {
             light = 1.0;
         } else {
-            for (UObject* a : world().actors) {
+            World& w = world();
+            static ULevel* cachedAiLightLevel = nullptr;
+            static size_t cachedAiFirstDyn = 0;
+            static std::vector<UObject*> cachedStaticLights;
+            const size_t firstDyn = std::min(w.firstDynamicActor, w.actors.size());
+            if (cachedAiLightLevel != w.level || cachedAiFirstDyn != firstDyn) {
+                cachedStaticLights.clear();
+                for (size_t i = 0; i < firstDyn; i++) {
+                    UObject* a = w.actors[i];
+                    if (alive(a) && (actor::LightType(a) != 0 || !actor::bStatic(a))) {
+                        cachedStaticLights.push_back(a);
+                    }
+                }
+                cachedAiLightLevel = w.level;
+                cachedAiFirstDyn = firstDyn;
+            }
+            auto accumLight = [&](UObject* a) {
                 if (!alive(a) || actor::LightType(a) == 0 || actor::LightBrightness(a) == 0 || a == self) {
-                    continue;
+                    return;
                 }
                 float radius = 25.0f * (static_cast<float>(actor::LightRadius(a)) + 1.0f);
                 float radiusSquared = radius * radius;
                 float distanceSquared = (point - actor::Location(a)).sizeSquared();
                 if (!(radiusSquared > distanceSquared)) {
-                    continue;
+                    return;
                 }
                 CheckResult hit;
-                if (actor::bStatic(a) && world().lineCheck(hit, actor::Location(a), point, {}, self, TRACE_Movers | TRACE_Level)) {
-                    continue;
+                if (actor::bStatic(a) && w.lineCheck(hit, actor::Location(a), point, {}, self, TRACE_Movers | TRACE_Level)) {
+                    return;
                 }
                 double attenuation = 1.0 - std::sqrt(static_cast<double>(distanceSquared / radiusSquared));
                 light += intensity(actor::LightBrightness(a), actor::LightSaturation(a)) * attenuation;
+            };
+            for (UObject* a : cachedStaticLights) {
+                accumLight(a);
+            }
+            for (size_t i = firstDyn; i < w.actors.size(); i++) {
+                accumLight(w.actors[i]);
             }
             light *= 0.5;
         }
@@ -1001,7 +1024,16 @@ namespace dx {
         int32_t processed = 0;
         refProcessing++;
         auto start = std::chrono::steady_clock::now();
+        int32_t scoredCount = 0;
         int32_t newSlot = (curSlot + 1) & 15;
+        forEachType(*this, [](UAIEventType* type) {
+            for (UAIEvent* event = type->senders; event; event = event->next) {
+                UAISenderEvent* sender = static_cast<UAISenderEvent*>(event);
+                if (!sender->deleted && sender->actor && sender->actor->data) {
+                    sender->cachedLoc = actor::Location(sender->actor);
+                }
+            }
+        });
         UAIReceiverEvent* receiver = processHead;
         while (receiver) {
             bool scored = false;
@@ -1018,18 +1050,20 @@ namespace dx {
                 UObject* bestActor = nullptr;
                 receiver->params = AIParams();
                 bool anyRange = false;
-                if (type && !w.inStasis(self)) {
+                UAIEvent* firstSender = type ? type->senders : nullptr;
+                if (firstSender && !w.inStasis(self)) {
                     anyRange = w.timeSeconds - actor::LastRenderTime(self) <= 5.0f || actor::DistanceFromPlayer(self) <= 1200.0f;
                 }
+                const Vector selfLoc = (firstSender && !anyRange) ? actor::Location(self) : Vector {};
                 int32_t count = 0;
                 float distSq = 0;
-                for (UAIEvent* event = type ? type->senders : nullptr; event; event = event->next) {
+                for (UAIEvent* event = firstSender; event; event = event->next) {
                     UAISenderEvent* sender = static_cast<UAISenderEvent*>(event);
                     if (sender->deleted || !sender->actor || sender->actor == self) {
                         continue;
                     }
                     if (!anyRange) {
-                        distSq = (actor::Location(self) - actor::Location(sender->actor)).sizeSquared();
+                        distSq = (selfLoc - sender->cachedLoc).sizeSquared();
                     }
                     if (distSq > 160000.0f) {
                         continue;
@@ -1092,7 +1126,7 @@ namespace dx {
                 receiver->lastBestActor = bestActor;
             }
             processed++;
-            if (scored && aiTimeBudget && std::chrono::steady_clock::now() - start > std::chrono::milliseconds(2)) {
+            if (scored && aiTimeBudget && ((++scoredCount & 7) == 0) && std::chrono::steady_clock::now() - start > std::chrono::milliseconds(2)) {
                 break;
             }
             receiver = receiver->procNext;
@@ -1320,23 +1354,25 @@ namespace dx {
             counter += 0.2f;
         }
         counter -= deltaSeconds;
+        static const Name nameSeePlayer("SeePlayer");
+        static const Name nameEnemyNotVisible("EnemyNotVisible");
         if (pawn::bIsPlayer(a) && !actor::bHidden(a) && levelInfo) {
             for (UObject* other = levelinfo::PawnList(levelInfo); other; other = pawn::nextPawn(other)) {
-                if (other == a || other->destroyed || pawn::SightCounter(other) >= 0 || !vm::findEvent(other, Name("SeePlayer"))) {
+                if (other == a || other->destroyed || pawn::SightCounter(other) >= 0 || !vm::findEvent(other, nameSeePlayer)) {
                     continue;
                 }
                 if (lineOfSightTo(other, a, true, false)) {
-                    vm::Call(other, Name("SeePlayer")).obj(a).run();
+                    vm::Call(other, nameSeePlayer).obj(a).run();
                 }
             }
         }
-        if (counter < 0 && vm::findEvent(a, Name("EnemyNotVisible"))) {
+        if (counter < 0 && vm::findEvent(a, nameEnemyNotVisible)) {
             UObject* enemy = pawn::Enemy(a);
             if (enemy) {
                 if (lineOfSightTo(a, enemy, false, false)) {
                     pawn::LastSeenTime(a) = timeSeconds;
                 } else {
-                    vm::event(a, Name("EnemyNotVisible"));
+                    vm::event(a, nameEnemyNotVisible);
                 }
             }
             pawn::SightCounter(a) = 0.1f;

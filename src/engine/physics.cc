@@ -348,8 +348,16 @@ namespace dx {
                 Vector subLocation = actor::Location(a);
                 Vector subMove = delta;
                 bool zeroMove = delta.sizeSquared() < 1e-6f;
-                Vector facing = rotationAxes(actor::Rotation(a)).xAxis;
-                Vector ladderDir = accelDir.zero() ? facing : accelDir;
+                Vector facing {};
+                bool hasFacing = false;
+                auto getFacing = [&]() -> const Vector& {
+                    if (!hasFacing) {
+                        hasFacing = true;
+                        facing = rotationVector(actor::Rotation(a));
+                    }
+                    return facing;
+                };
+                const Vector& ladderDir = accelDir.zero() ? getFacing() : accelDir;
                 if (ladderAhead(a, ladderDir)) {
                     if (zeroMove || accelDir.zero()) {
                         remaining = 0;
@@ -362,7 +370,7 @@ namespace dx {
                     }
                     continue;
                 }
-                if (!zeroMove && !accelDir.zero() && ladderAhead(a, facing)) {
+                if (!zeroMove && !accelDir.zero() && ladderAhead(a, getFacing())) {
                     move(a, delta, hit);
                     if (a->destroyed) {
                         return;

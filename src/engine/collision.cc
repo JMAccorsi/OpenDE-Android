@@ -1204,9 +1204,9 @@ namespace dx {
         if (actor::StandingCount(a) && !test) {
             Rotator oldRotation = actor::Rotation(a);
             int32_t deltaYaw = rotation.yaw - oldRotation.yaw;
-            for (UObject* other : std::vector<UObject*>(actors)) {
+            auto moveBasedActor = [&](UObject* other) {
                 if (!other || other->destroyed || actor::Base(other) != a) {
-                    continue;
+                    return;
                 }
                 Vector rotationMotion;
                 if (!(rotation == oldRotation)) {
@@ -1221,6 +1221,64 @@ namespace dx {
                 moveActor(other, finalDelta + rotationMotion, otherRotation, otherHit, false, false, true, false);
                 if (isPawn(other)) {
                     pawn::ViewRotation(other).yaw += deltaYaw;
+                }
+            };
+            if (useBasedActorIndex && inTick && a != levelInfo) {
+                const auto snapshot = liveActors();
+                const uint64_t version = baseRelationsVersion;
+                bool rebuild = basedActorSnapshot != snapshot || basedActorIndexVersion != version;
+                if (!rebuild && basedActorIndexFrame != frame) {
+                    rebuild = !reuseBasedActorIndex
+                        || !std::all_of(basedActorEntries.begin(), basedActorEntries.end(), [](const BasedActorEntry& entry) {
+                            return *entry.baseSlot == entry.base;
+                        });
+                    if (!rebuild) {
+                        profBasedIndexReuses++;
+                    }
+                }
+                if (rebuild) {
+                    profBasedIndexBuilds++;
+                    basedActorIndices.clear();
+                    basedActorEntries.clear();
+                    if (reuseBasedActorIndex) {
+                        basedActorEntries.reserve(snapshot->size());
+                    }
+                    for (size_t i = 0; i < snapshot->size(); i++) {
+                        UObject* actor = (*snapshot)[i];
+                        UObject*& base = actor::Base(actor);
+                        const bool hasUsefulBase = base && base != levelInfo;
+                        if (reuseBasedActorIndex && (hasUsefulBase || !actor::bStatic(actor))) {
+                            // Check dynamic (and any based) slots at the next tick boundary too:
+                            // property writes can bypass setBase.
+                            basedActorEntries.push_back({ &base, base });
+                        }
+                        if (hasUsefulBase) {
+                            basedActorIndices[base].push_back(i);
+                        }
+                    }
+                    basedActorSnapshot = snapshot;
+                    basedActorIndexVersion = version;
+                }
+                basedActorIndexFrame = frame;
+                auto found = basedActorIndices.find(a);
+                if (found != basedActorIndices.end()) {
+                    // Recursion can rebuild the index. Keep the original actor
+                    // order and, after a SetBase callback, resume scanning its tail.
+                    basedIndexScratch = found->second;
+                    for (size_t idx = 0; idx < basedIndexScratch.size(); idx++) {
+                        const size_t i = basedIndexScratch[idx];
+                        moveBasedActor((*snapshot)[i]);
+                        if (version != baseRelationsVersion) {
+                            for (size_t next = i + 1; next < snapshot->size(); next++) {
+                                moveBasedActor((*snapshot)[next]);
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (UObject* other : std::vector<UObject*>(actors)) {
+                    moveBasedActor(other);
                 }
             }
         }

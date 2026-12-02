@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 namespace {
@@ -120,11 +121,15 @@ namespace {
 
     std::vector<dx::UObject*> recorded;
     dx::UObject* recordSpawnClass = nullptr;
+    std::function<void()> mutateActorList;
 
     void recordTarget(dx::UObject* self, dx::Frame& stack, void*)
     {
         dx::vm::finish(stack);
         recorded.push_back(dx::actor::Target(self));
+        if (mutateActorList && recorded.size() == 1) {
+            mutateActorList();
+        }
         if (recordSpawnClass) {
             dx::UClass* cls = dx::cast<dx::UClass>(recordSpawnClass);
             recordSpawnClass = nullptr;
@@ -380,6 +385,47 @@ TEST_CASE("AllActors visits actors spawned inside the loop and CycleActors wraps
     REQUIRE(cycled.size() == 1);
     CHECK(cycled[0] == island.world.levelInfo);
     CHECK(index == last);
+}
+
+TEST_CASE("CycleActors Pawn index preserves order and cursor when the list changes inside the iterator", "[data]")
+{
+    IslandWorld island;
+    auto& world = island.world;
+    dx::UObject* player = world.player();
+    REQUIRE(player != nullptr);
+    dx::UObject* caller = spawnClass(world, "DeusEx.Switch1", dx::actor::Location(player));
+    auto* hitPoints = caller->cls->findProperty(dx::Name("HitPoints"));
+    REQUIRE(hitPoints != nullptr);
+    int32_t& cursor = *reinterpret_cast<int32_t*>(caller->data + hitPoints->offset);
+    dx::UObject first, removed, last, added;
+    first.cls = removed.cls = last.cls = added.cls = player->cls;
+    Bytecode cycle;
+    cycle.native(1002).object(dx::engineClasses().pawn).member(caller, "Target").member(caller, "HitPoints").end();
+
+    const bool originalOption = dx::World::useCyclePawnIndex;
+    for (bool indexed : { false, true }) {
+        dx::World::useCyclePawnIndex = indexed;
+        removed.destroyed = false;
+        world.actors = { caller, nullptr, &first, caller, &removed, nullptr, &last };
+        world.actorsVersion++;
+        cursor = 5;
+        CHECK(runIterator(caller, cycle) == std::vector<dx::UObject*>{ &last, &first, &removed });
+        CHECK(cursor == 5);
+
+        cursor = 0;
+        mutateActorList = [&]() {
+            removed.destroyed = true;
+            world.actors.push_back(&added);
+            world.actors.erase(world.actors.begin() + 1);
+            world.actors.erase(world.actors.begin() + 2);
+            world.actorsVersion++;
+        };
+        const auto visited = runIterator(caller, cycle);
+        mutateActorList = {};
+        CHECK(visited == std::vector<dx::UObject*>{ &first, &last, &added });
+        CHECK(cursor == 6);
+    }
+    dx::World::useCyclePawnIndex = originalOption;
 }
 
 TEST_CASE("Trace defaults to tracing actors when the caller collides and a miss reports a zero hit location", "[data]")

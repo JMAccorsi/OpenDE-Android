@@ -14,6 +14,7 @@ namespace dx {
             {
                 names.push_back("None");
                 lookup.emplace("none", 0);
+                detail::gNameCount = 1;
             }
 
             uint32_t lookupIndex(std::string_view text) const
@@ -38,6 +39,7 @@ namespace dx {
                 }
                 uint32_t index = static_cast<uint32_t>(names.size());
                 names.emplace_back(text);
+                detail::gNameCount = static_cast<uint32_t>(names.size());
                 lookup.emplace(std::move(key), index);
                 return index;
             }
@@ -63,15 +65,6 @@ namespace dx {
     Name::Name(const std::string& text)
         : Name(std::string_view(text))
     {
-    }
-
-    Name Name::fromIndex(uint32_t index)
-    {
-        Name name;
-        if (index < table().names.size()) {
-            name.id = index;
-        }
-        return name;
     }
 
     Name Name::find(std::string_view text)

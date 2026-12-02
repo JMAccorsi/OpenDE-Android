@@ -996,8 +996,14 @@ namespace game {
             trackedPlayer_ = player;
         }
 
-        const bool isDxPlayer = dx::offsets_deusexplayer.Energy != 0 &&
-            player->cls && player->cls->isChildOf(dx::objects::findClass("DeusEx.DeusExPlayer"));
+        static dx::UClass* cachedPlayerCls = nullptr;
+        static bool cachedIsDxPlayer = false;
+        if (player->cls != cachedPlayerCls) {
+            cachedPlayerCls = player->cls;
+            dx::UClass* dxPlayerClass = dx::objects::findClass("DeusEx.DeusExPlayer");
+            cachedIsDxPlayer = dxPlayerClass && cachedPlayerCls && cachedPlayerCls->isChildOf(dxPlayerClass);
+        }
+        const bool isDxPlayer = dx::offsets_deusexplayer.Energy != 0 && cachedIsDxPlayer;
 
         // 1. Continuous camera shake (ShakeView: helicopters, scripted quakes, heavy impacts)
         continuousShakeLow_ = 0.0f;
@@ -1187,27 +1193,63 @@ namespace game {
         if (isDxPlayer && dx::offsets_deusexplayer.AugmentationSystem != 0) {
             dx::UObject* augMgr = dx::deusexplayer::AugmentationSystem(player);
             if (augMgr && !augMgr->destroyed && augMgr->cls) {
-                static const dx::Name nameFirstAug("FirstAug");
-                static const dx::Name nameNext("next");
-                static const dx::Name nameIsActive("bIsActive");
-                static const dx::Name nameAlwaysActive("bAlwaysActive");
-                dx::UProperty* firstProp = augMgr->cls->findProperty(nameFirstAug);
-                dx::UObject* aug = (firstProp && firstProp->type == dx::PropType::Object)
-                    ? *reinterpret_cast<dx::UObject* const*>(augMgr->data + firstProp->offset)
+                static dx::UClass* cachedAugMgrCls = nullptr;
+                static bool hasFirstProp = false;
+                static size_t firstOffset = 0;
+                if (augMgr->cls != cachedAugMgrCls) {
+                    cachedAugMgrCls = augMgr->cls;
+                    static const dx::Name nameFirstAug("FirstAug");
+                    dx::UProperty* firstProp = cachedAugMgrCls->findProperty(nameFirstAug);
+                    hasFirstProp = firstProp && firstProp->type == dx::PropType::Object;
+                    firstOffset = hasFirstProp ? firstProp->offset : 0;
+                }
+                dx::UObject* aug = hasFirstProp
+                    ? *reinterpret_cast<dx::UObject* const*>(augMgr->data + firstOffset)
                     : nullptr;
+                struct AugOffsets {
+                    dx::UClass* cls = nullptr;
+                    size_t isActOff = 0;
+                    size_t alwaysOff = 0;
+                    size_t nextOff = 0;
+                    bool hasIsAct = false;
+                    bool hasAlways = false;
+                    bool hasNext = false;
+                };
+                static AugOffsets augCache[4];
+                auto lookupAugOffsets = [&](dx::UClass* cls) -> const AugOffsets& {
+                    for (const AugOffsets& e : augCache) {
+                        if (e.cls == cls) {
+                            return e;
+                        }
+                    }
+                    static uint32_t slotCursor = 0;
+                    AugOffsets& e = augCache[(slotCursor++) & 3u];
+                    static const dx::Name nameNext("next");
+                    static const dx::Name nameIsActive("bIsActive");
+                    static const dx::Name nameAlwaysActive("bAlwaysActive");
+                    dx::UProperty* pAct = cls->findProperty(nameIsActive);
+                    dx::UProperty* pAlw = cls->findProperty(nameAlwaysActive);
+                    dx::UProperty* nextProp = cls->findProperty(nameNext);
+                    e.cls = cls;
+                    e.hasIsAct = pAct && pAct->type == dx::PropType::Bool;
+                    e.isActOff = e.hasIsAct ? pAct->offset : 0;
+                    e.hasAlways = pAlw && pAlw->type == dx::PropType::Bool;
+                    e.alwaysOff = e.hasAlways ? pAlw->offset : 0;
+                    e.hasNext = nextProp && nextProp->type == dx::PropType::Object;
+                    e.nextOff = e.hasNext ? nextProp->offset : 0;
+                    return e;
+                };
                 uint32_t mask = 0;
                 uint32_t bitIdx = 0;
                 for (int guard = 0; aug && !aug->destroyed && aug->cls && guard < 24; ++guard, ++bitIdx) {
-                    dx::UProperty* pAct = aug->cls->findProperty(nameIsActive);
-                    dx::UProperty* pAlw = aug->cls->findProperty(nameAlwaysActive);
-                    bool alwaysAct = (pAlw && pAlw->type == dx::PropType::Bool) && (*reinterpret_cast<const uint32_t*>(aug->data + pAlw->offset) != 0);
-                    bool isAct = (pAct && pAct->type == dx::PropType::Bool) && (*reinterpret_cast<const uint32_t*>(aug->data + pAct->offset) != 0);
+                    const AugOffsets& off = lookupAugOffsets(aug->cls);
+                    bool alwaysAct = off.hasAlways && (*reinterpret_cast<const uint32_t*>(aug->data + off.alwaysOff) != 0);
+                    bool isAct = off.hasIsAct && (*reinterpret_cast<const uint32_t*>(aug->data + off.isActOff) != 0);
                     if (!alwaysAct && isAct) {
                         mask |= (1u << bitIdx);
                     }
-                    dx::UProperty* nextProp = aug->cls->findProperty(nameNext);
-                    aug = (nextProp && nextProp->type == dx::PropType::Object)
-                        ? *reinterpret_cast<dx::UObject* const*>(aug->data + nextProp->offset)
+                    aug = off.hasNext
+                        ? *reinterpret_cast<dx::UObject* const*>(aug->data + off.nextOff)
                         : nullptr;
                 }
                 if (hasPrevAugMask_ && inGameplay && mask != prevActiveAugMask_) {

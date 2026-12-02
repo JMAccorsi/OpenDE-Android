@@ -235,6 +235,9 @@ namespace dx {
             vm::Call(base, Name("Detach")).obj(a).run();
         }
         actor::Base(a) = newBase;
+        if (World* world = World::current; world && ((base && base != level) || (newBase && newBase != level))) {
+            world->baseRelationsVersion++;
+        }
         if (newBase && newBase != level) {
             actor::StandingCount(newBase)++;
             vm::Call(newBase, Name("Attach")).obj(a).run();
@@ -430,8 +433,13 @@ namespace dx {
             level->travelInfo = arrivalTravelInfo;
         }
         url = mapUrl;
+        vm::invalidatePropertyCache();
         actors.clear();
         actorsVersion++;
+        moverActorsVersion++;
+        actorDestroySeq = 0;
+        cycleClassSlots.clear();
+        cycleClassVersion = ~uint64_t{0};
         for (UObject* a : level->actors) {
             if (a || actors.size() < 2) {
                 actors.push_back(a);
@@ -440,6 +448,7 @@ namespace dx {
         level->actors = actors;
         collisionHash.clear();
         collisionHash.sync(actors);
+        collisionPreSynced = false;
         levelInfo = actors.empty() ? nullptr : actors[0];
         if (!levelInfo) {
             return false;
@@ -585,6 +594,7 @@ namespace dx {
         }
         actors = sorted;
         actorsVersion++;
+        moverActorsVersion++;
         level->actors = actors;
         collisionHash.sync(actors);
         if (gameInfo) {
@@ -844,6 +854,9 @@ namespace dx {
         }
         actors.push_back(a);
         actorsVersion++;
+        if (a->hasClassBit(CLS_Mover)) {
+            moverActorsVersion++;
+        }
         if (level) {
             level->actors = actors;
         }
@@ -856,6 +869,7 @@ namespace dx {
         actor::OldLocation(a) = spawnLocation;
         actor::Rotation(a) = rotation;
         collisionHash.update(a);
+        collisionPreSynced = false;
         region(a) = { levelInfo, -1, 0 };
         if (a->hasClassBit(CLS_Pawn)) {
             *reinterpret_cast<PointRegion*>(pawn::FootRegion(a)) = { levelInfo, -1, 0 };
@@ -936,6 +950,7 @@ namespace dx {
             }
         }
         collisionHash.remove(a);
+        collisionPreSynced = false;
         vm::event(a, Name("Destroyed"));
         if (a->destroyed) {
             return true;
@@ -962,6 +977,9 @@ namespace dx {
             *it = nullptr;
         }
         actorsVersion++;
+        if (a->hasClassBit(CLS_Mover)) {
+            moverActorsVersion++;
+        }
         actor::bDeleteMe(a) = 1;
         if (UObject* iterator = actor::RenderInterface(a)) {
             actor::RenderInterface(a) = nullptr;
@@ -970,7 +988,9 @@ namespace dx {
             }
         }
         a->destroyed = true;
+        actorDestroySeq++;
         collisionHash.remove(a);
+        collisionPreSynced = false;
         audio::actorDestroyed(a);
         if (localPlayer == a) {
             localPlayer = nullptr;
@@ -982,8 +1002,7 @@ namespace dx {
 
     std::shared_ptr<const std::vector<UObject*>> World::liveActors()
     {
-        uint64_t destroys = objects::destroyCount();
-        if (!liveActorsCache || liveActorsVersion != actorsVersion || liveActorsDestroys != destroys) {
+        if (!liveActorsCache || liveActorsVersion != actorsVersion || liveActorsDestroys != actorDestroySeq) {
             auto list = std::make_shared<std::vector<UObject*>>();
             list->reserve(actors.size());
             for (UObject* a : actors) {
@@ -993,9 +1012,57 @@ namespace dx {
             }
             liveActorsCache = list;
             liveActorsVersion = actorsVersion;
-            liveActorsDestroys = destroys;
+            liveActorsDestroys = actorDestroySeq;
         }
         return liveActorsCache;
+    }
+
+    UObject* World::nextCycledPawn(size_t& slot, size_t& limit, size_t& scanned)
+    {
+        return nextCycledActor(engineClasses().pawn, slot, limit, scanned);
+    }
+
+    UObject* World::nextCycledActor(const UClass* cls, size_t& slot, size_t& limit, size_t& scanned)
+    {
+        const size_t count = actors.size();
+        limit = std::min(limit, count);
+        if (scanned >= limit) {
+            return nullptr;
+        }
+        if (cycleClassVersion != actorsVersion) {
+            cycleClassSlots.clear();
+            cycleClassVersion = actorsVersion;
+        }
+        auto [it, inserted] = cycleClassSlots.try_emplace(cls);
+        std::vector<size_t>& slots = it->second;
+        if (inserted) {
+            for (size_t i = 0; i < count; i++) {
+                UObject* actor = actors[i];
+                if (actor && (!cls || actor->isA(cls))) {
+                    slots.push_back(i);
+                }
+            }
+        }
+        // Keep the original budget in actor slots, including skipped slots.
+        // The script body may have changed the list since the previous call.
+        while (scanned < limit) {
+            if (slot >= count) {
+                slot = 0;
+            }
+            const size_t end = slot + std::min(limit - scanned, count - slot);
+            auto next = std::lower_bound(slots.begin(), slots.end(), slot);
+            for (; next != slots.end() && *next < end; ++next) {
+                UObject* actor = actors[*next];
+                if (actor && !actor->destroyed) {
+                    scanned += *next - slot + 1;
+                    slot = *next + 1;
+                    return actor;
+                }
+            }
+            scanned += end - slot;
+            slot = end;
+        }
+        return nullptr;
     }
 
     void World::cleanupDestroyed()
@@ -1066,27 +1133,47 @@ namespace dx {
             return false;
         }
         actor::bTicked(a) = tickParity;
+        const float lastRenderTime = actor::LastRenderTime(a);
+        const float unseenTime = timeSeconds - lastRenderTime;
+        const bool isScriptedPawn = a->hasClassBit(CLS_ScriptedPawn);
 #ifdef __ANDROID__
-        if (hasCachedPlayerLoc && !actor::bStatic(a)) {
-            actor::DistanceFromPlayer(a) = (actor::Location(a) - cachedPlayerLoc).size();
-        }
+        bool distSqComputed = false;
+        float cachedDistSq = 0.0f;
+        auto playerDistSq = [&]() -> float {
+            if (!distSqComputed) {
+                distSqComputed = true;
+                cachedDistSq = (actor::Location(a) - cachedPlayerLoc).sizeSquared();
+            }
+            return cachedDistSq;
+        };
 #endif
-        if (a->hasClassBit(CLS_ScriptedPawn) && scriptedpawn::bDisappear(a) && (timeSeconds - actor::LastRenderTime(a)) > 5.0f) {
+        if (isScriptedPawn && scriptedpawn::bDisappear(a) && unseenTime > 5.0f) {
             destroy(a);
             return true;
         }
-        if (inStasis(a)) {
-            if (actor::bTransient(a) && actor::Role(a) >= 2) {
-                destroy(a);
+        const uint8_t phys = actor::Physics(a);
+        if (unseenTime > 5.0f && actor::bStasis(a)
+            && (actor::bForceStasis(a) || phys == PHYS_None || phys == PHYS_Rotating)) {
+            const uint8_t zone = region(a).zoneNumber;
+            const float zoneRenderTime = level && level->model && zone < level->model->zones.size() ? level->model->zones[zone].lastRenderTime : 0.0f;
+#ifdef __ANDROID__
+            const bool farForStasis = hasCachedPlayerLoc ? (playerDistSq() > 1440000.0f) : (actor::DistanceFromPlayer(a) > 1200.0f);
+#else
+            const bool farForStasis = actor::DistanceFromPlayer(a) > 1200.0f;
+#endif
+            if (timeSeconds - zoneRenderTime > 5.0f || farForStasis) {
+                if (actor::bTransient(a) && actor::Role(a) >= 2) {
+                    destroy(a);
+                }
+                return true;
             }
-            return true;
         }
 #ifdef __ANDROID__
         if (a != localPlayer && !actor::bAlwaysTick(a)) {
             if (a->hasClassBit(CLS_Animal) || a->hasClassBit(CLS_FlockPawn)) {
-                if (pawn::Enemy(a) == nullptr
-                    && (timeSeconds - actor::LastRenderTime(a)) > 1.5f
-                    && actor::DistanceFromPlayer(a) > 700.0f) {
+                if (unseenTime > 1.5f
+                    && (hasCachedPlayerLoc ? (playerDistSq() > 490000.0f) : (actor::DistanceFromPlayer(a) > 700.0f))
+                    && pawn::Enemy(a) == nullptr) {
                     if (((frame + a->handle) & 3u) != 0) {
                         return true;
                     }
@@ -1104,12 +1191,19 @@ namespace dx {
                 }
                 if (!playerOwned) {
                     const float ownerUnseen = timeSeconds - actor::LastRenderTime(owner);
-                    const float ownerDist = actor::DistanceFromPlayer(owner);
-                    if (a->hasClassBit(CLS_Decal) && ownerUnseen > 1.0f && ownerDist > 800.0f) {
-                        return true;
+                    const float ownerDistSq = hasCachedPlayerLoc
+                        ? (actor::Location(owner) - cachedPlayerLoc).sizeSquared()
+                        : (actor::DistanceFromPlayer(owner) * actor::DistanceFromPlayer(owner));
+                    if (a->hasClassBit(CLS_Decal)) {
+                        if (ownerUnseen > 0.5f && ownerDistSq > 250000.0f) {
+                            return true;
+                        }
+                        if (owner->hasClassBit(CLS_Pawn) && actor::Velocity(owner).sizeSquared() < 1.0f && ((frame + a->handle) & 3u) != 0) {
+                            return true;
+                        }
                     }
-                    if (a->hasClassBit(CLS_Inventory) && actor::Physics(a) == PHYS_None
-                        && ownerUnseen > 1.0f && ownerDist > 600.0f
+                    if (phys == PHYS_None && a->hasClassBit(CLS_Inventory)
+                        && ownerUnseen > 1.0f && ownerDistSq > 360000.0f
                         && (!owner->hasClassBit(CLS_Pawn) || pawn::Enemy(owner) == nullptr)
                         && (!a->stateFrame || a->stateFrame->latentAction == 0)) {
                         const float tr = actor::TimerRate(a);
@@ -1122,17 +1216,17 @@ namespace dx {
                             return true;
                         }
                     }
-                    if (actor::bHidden(a) && actor::Physics(a) == PHYS_None && actor::TimerRate(a) <= 0.0f
+                    if (phys == PHYS_None && actor::bHidden(a) && actor::TimerRate(a) <= 0.0f
                         && actor::LightType(a) == 0
                         && (!a->stateFrame || a->stateFrame->latentAction == 0)
-                        && ownerUnseen > 1.5f && ownerDist > 900.0f) {
+                        && ownerUnseen > 1.5f && ownerDistSq > 810000.0f) {
                         return true;
                     }
                 }
-            } else if (!owner && a->hasClassBit(CLS_Inventory)
-                && actor::Physics(a) == PHYS_None
+            } else if (!owner && phys == PHYS_None && a->hasClassBit(CLS_Inventory)
                 && (!a->stateFrame || a->stateFrame->latentAction == 0)
-                && (timeSeconds - actor::LastRenderTime(a)) > 3.0f && actor::DistanceFromPlayer(a) > 1000.0f) {
+                && unseenTime > 3.0f
+                && (hasCachedPlayerLoc ? (playerDistSq() > 1000000.0f) : (actor::DistanceFromPlayer(a) > 1000.0f))) {
                 const float tr = actor::TimerRate(a);
                 if (tr <= 0.0f) {
                     return true;
@@ -1142,28 +1236,49 @@ namespace dx {
                     tc += deltaSeconds;
                     return true;
                 }
-            } else if (a->hasClassBit(CLS_ScriptedPawn)
+            } else if (isScriptedPawn
+                && (phys == PHYS_Walking || phys == PHYS_None)
+                && unseenTime > 2.0f
                 && pawn::Enemy(a) == nullptr
-                && (actor::Physics(a) == PHYS_Walking || actor::Physics(a) == PHYS_None)
                 && !pawn::bOnFire(a)
-                && scriptedpawn::BleedRate(a) <= 0.0f
-                && (timeSeconds - actor::LastRenderTime(a)) > 2.5f) {
-                const float dist = actor::DistanceFromPlayer(a);
-                if (dist > 2500.0f) {
+                && scriptedpawn::BleedRate(a) <= 0.0f) {
+                const float distSq = hasCachedPlayerLoc ? playerDistSq() : (actor::DistanceFromPlayer(a) * actor::DistanceFromPlayer(a));
+                if (distSq > 2560000.0f) {
                     if (((frame + a->handle) & 3u) != 0) {
                         return true;
                     }
                     deltaSeconds = std::min(deltaSeconds * 4.0f, 0.16f);
-                } else if (dist > 1400.0f) {
+                } else if (distSq > 810000.0f) {
                     if (((frame + a->handle) & 1u) != 0) {
                         return true;
                     }
                     deltaSeconds = std::min(deltaSeconds * 2.0f, 0.12f);
                 }
+            } else if (phys == PHYS_None && a->cls) {
+                static const Name nameSeagullGen("SeagullGenerator");
+                static const Name nameSecCam("SecurityCamera");
+                if (a->cls->name == nameSeagullGen) {
+                    if (((frame + a->handle) & 3u) != 0) {
+                        return true;
+                    }
+                    deltaSeconds = std::min(deltaSeconds * 4.0f, 0.16f);
+                } else if (a->cls->name == nameSecCam && unseenTime > 2.0f
+                    && (hasCachedPlayerLoc ? (playerDistSq() > 1000000.0f) : (actor::DistanceFromPlayer(a) > 1000.0f))) {
+                    if (((frame + a->handle) & 3u) != 0) {
+                        return true;
+                    }
+                    deltaSeconds = std::min(deltaSeconds * 4.0f, 0.16f);
+                }
             }
         }
+        if (hasCachedPlayerLoc && !actor::bStatic(a)
+            && (isScriptedPawn || a->hasClassBit(CLS_Pawn)
+                || (a->cls && a->cls->classTickFunc && (!vm::skipNoopCalls || !a->cls->classTickFunc->isNoop || a->cls->classTickFunc->scriptOverride))
+                || (a->stateFrame && (a->stateFrame->code || (a->stateFrame->state && a->stateFrame->state->tickFunc))))) {
+            actor::DistanceFromPlayer(a) = std::sqrt(playerDistSq());
+        }
 #endif
-        if (a->hasClassBit(CLS_ScriptedPawn) && !deusex::scriptedPawnTick(*this, a, deltaSeconds)) {
+        if (isScriptedPawn && !deusex::scriptedPawnTick(*this, a, deltaSeconds)) {
             return true;
         }
 
@@ -1368,7 +1483,10 @@ namespace dx {
         };
         float tw0 = nowMs();
         paused = !levelinfo::Pauser(levelInfo).empty();
-        collisionHash.sync(actors, firstDynamicActor);
+        if (!collisionPreSynced) {
+            collisionHash.sync(actors, firstDynamicActor);
+        }
+        collisionPreSynced = false;
         hasCachedPlayerLoc = (localPlayer && !localPlayer->destroyed);
         if (hasCachedPlayerLoc) {
             cachedPlayerLoc = actor::Location(localPlayer);
@@ -1383,6 +1501,12 @@ namespace dx {
             }
 #else
             for (size_t i = firstDynamicActor; i < actors.size(); i++) {
+                if (i + 2 < actors.size() && actors[i + 2]) {
+                    __builtin_prefetch(actors[i + 2], 0, 1);
+                }
+                if (i + 1 < actors.size() && actors[i + 1] && actors[i + 1]->data) {
+                    __builtin_prefetch(actors[i + 1]->data, 0, 1);
+                }
                 UObject* a = actors[i];
                 if (a && !a->destroyed && !actor::bStatic(a)) {
                     actor::DistanceFromPlayer(a) = (actor::Location(a) - cachedPlayerLoc).size();
@@ -1395,6 +1519,8 @@ namespace dx {
         profTickPlayerVmMs = 0;
         profTickActorVmMs = 0;
         profTickVmCount = 0;
+        profBasedIndexBuilds = 0;
+        profBasedIndexReuses = 0;
         profTickTopMs = 0;
         profTickTopClass = "";
         profTickPhysMs = 0;
@@ -1407,10 +1533,39 @@ namespace dx {
             newlySpawned.clear();
             int updated = 0;
             for (size_t i = firstDynamicActor; i < actors.size(); i++) {
+                if (i + 4 < actors.size() && actors[i + 4]) {
+                    __builtin_prefetch(actors[i + 4], 0, 1);
+                }
+                if (i + 3 < actors.size() && actors[i + 3]) {
+                    UObject* pa = actors[i + 3];
+                    if (pa->data) {
+                        __builtin_prefetch(pa->data, 0, 1);
+                        __builtin_prefetch(pa->data + offsets_actor.Physics, 0, 1);
+                        __builtin_prefetch(pa->data + offsets_actor.Mesh, 0, 1);
+                    }
+                    if (pa->stateFrame) {
+                        __builtin_prefetch(pa->stateFrame.get(), 0, 1);
+                    }
+                }
                 UObject* a = actors[i];
                 if (!a || a->destroyed) {
                     continue;
                 }
+#ifdef __ANDROID__
+                const auto& sf = a->stateFrame;
+                if ((!sf || (sf->latentAction == 0 && !sf->code && (!sf->state || !sf->state->tickFunc || (vm::skipNoopCalls && sf->state->tickFunc->isNoop && !sf->state->tickFunc->scriptOverride))))
+                    && !a->hasClassBit(CLS_Pawn)
+                    && !a->hasClassBit(CLS_Mover)
+                    && !actor::bTransient(a)
+                    && actor::Physics(a) == PHYS_None
+                    && actor::TimerRate(a) <= 0.0f
+                    && actor::LifeSpan(a) == 0.0f
+                    && (!a->cls || !a->cls->classTickFunc || (vm::skipNoopCalls && a->cls->classTickFunc->isNoop && !a->cls->classTickFunc->scriptOverride))
+                    && (!actor::Mesh(a) || actor::AnimSequence(a).none() || (actor::AnimRate(a) == 0.0f && actor::TweenRate(a) == 0.0f))) {
+                    actor::bTicked(a) = tickParity;
+                    continue;
+                }
+#endif
                 tickedActors++;
                 updated += tickActor(a, delta) ? 1 : 0;
             }
@@ -1436,6 +1591,12 @@ namespace dx {
             profTickedCount = tickedActors;
         } else {
             for (size_t i = firstDynamicActor; i < actors.size(); i++) {
+                if (i + 2 < actors.size() && actors[i + 2]) {
+                    __builtin_prefetch(actors[i + 2], 0, 1);
+                }
+                if (i + 1 < actors.size() && actors[i + 1] && actors[i + 1]->data) {
+                    __builtin_prefetch(actors[i + 1]->data, 0, 1);
+                }
                 UObject* a = actors[i];
                 if (!a || a->destroyed) {
                     continue;

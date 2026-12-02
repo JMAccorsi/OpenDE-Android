@@ -441,6 +441,11 @@ namespace dx {
         textures->beginFrame(time);
     }
 
+    void GLRenderDevice::prepareProceduralTextures(double nextTime)
+    {
+        textures->prepareProcedural(nextTime);
+    }
+
     UTexture* GLRenderDevice::animated(UTexture* texture)
     {
         return textures->animated(texture);
@@ -526,5 +531,10 @@ namespace dx {
         drawCalls = shader->drawCalls();
         triangles = shader->triangles();
         lightmapUploads = lightmapUploadsCount;
+    }
+
+    void GLRenderDevice::canvasCounters(int32_t& batches, int32_t& verts, int32_t& samplerSwitches, int32_t& scissorSwitches, int32_t& texSwitches, int32_t& stateSwitches) const
+    {
+        canvasImpl->getStats(batches, verts, samplerSwitches, scissorSwitches, texSwitches, stateSwitches);
     }
 }

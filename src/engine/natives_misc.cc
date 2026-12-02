@@ -734,6 +734,6 @@ namespace dx {
         vm::registerNative(315, nativeUnWarp);
         vm::registerNative("Decal", "AttachDecal", nativeAttachDecal);
         vm::registerNative("Decal", "DetachDecal", nativeDetachDecal);
-        vm::registerScriptOverride("PlayerPawn", "ViewFlash", nativePlayerPawnViewFlash);
+        vm::registerScriptOverride("PlayerPawn", "ViewFlash", nativePlayerPawnViewFlash, 488, 0x57c8bdca3a49c537ULL);
     }
 }

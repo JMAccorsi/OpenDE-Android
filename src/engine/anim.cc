@@ -400,14 +400,16 @@ namespace dx {
                         if (a->stateFrame && a->stateFrame->latentAction == latent::FinishAnim) {
                             actor::bAnimFinished(a) = 1;
                         }
-                        vm::event(a, Name("AnimEnd"));
+                        static const Name nameAnimEnd("AnimEnd");
+                        vm::event(a, nameAnimEnd);
                     }
                 } else {
                     seconds = seconds * (frame - last) / (frame - oldFrame);
                     frame = last;
                     actor::bAnimFinished(a) = 1;
                     actor::AnimRate(a) = 0;
-                    vm::event(a, Name("AnimEnd"));
+                    static const Name nameAnimEnd("AnimEnd");
+                    vm::event(a, nameAnimEnd);
                 }
             } else {
                 frame += actor::TweenRate(a) * seconds;
@@ -416,7 +418,8 @@ namespace dx {
                     frame = 0;
                     if (actor::AnimRate(a) == 0) {
                         actor::bAnimFinished(a) = 1;
-                        vm::event(a, Name("AnimEnd"));
+                        static const Name nameAnimEnd("AnimEnd");
+                        vm::event(a, nameAnimEnd);
                     }
                 } else {
                     break;

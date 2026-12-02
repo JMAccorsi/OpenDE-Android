@@ -72,6 +72,7 @@ namespace dx {
 
         void setViewportSize(float width, float height);
         void setUIScale(float scale);
+        void setSkipModalScaleAtMinimum(bool enabled);
         void setFrameCanvas(Canvas2D* canvas);
         void setViewportDrawer(ViewportDrawer drawer);
         void setActorDrawer(ActorDrawer drawer);

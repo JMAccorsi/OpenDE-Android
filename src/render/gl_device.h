@@ -77,6 +77,7 @@ namespace dx {
         bool queryResult(uint32_t query, bool& visible) override;
 
         void beginTextureFrame(double time) override;
+        void prepareProceduralTextures(double nextTime) override;
         UTexture* animated(UTexture* texture) override;
         const GLTextureInfo* texture(UTexture* texture) override;
         uint32_t whiteTexture() override;
@@ -91,6 +92,7 @@ namespace dx {
         void beginCanvas(int width, int height) override;
         void flushCanvas() override;
         void frameCounters(int32_t& drawCalls, int32_t& triangles, int32_t& lightmapUploads) const override;
+        void canvasCounters(int32_t& batches, int32_t& verts, int32_t& samplerSwitches, int32_t& scissorSwitches, int32_t& texSwitches, int32_t& stateSwitches) const override;
 
     private:
         std::unique_ptr<UberShader> shader;

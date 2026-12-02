@@ -23,7 +23,11 @@
 
 namespace dx::audio {
     namespace {
+#ifdef __ANDROID__
+        using Ext = double;
+#else
         using Ext = long double;
+#endif
 
         constexpr uint8_t TransitionFade = 3;
         constexpr uint8_t TransitionFastFade = 4;
@@ -198,6 +202,9 @@ namespace dx::audio {
             std::unordered_set<UObject*> presentActors;
             uint64_t presentVersion = ~0ull;
             ULevel* presentLevel = nullptr;
+            std::vector<UObject*> staticAmbientActors;
+            ULevel* ambientLevel = nullptr;
+            size_t ambientFirstDynamic = 0;
         };
 
         State& state()
@@ -211,7 +218,7 @@ namespace dx::audio {
             static const std::array<int16_t, 32768> table = [] {
                 std::array<int16_t, 32768> values {};
                 for (size_t i = 0; i < values.size(); i++) {
-                    values[i] = static_cast<int16_t>(std::sqrt(static_cast<Ext>(i) * static_cast<Ext>(1.0 / 32767.0)) * 32767.0L);
+                    values[i] = static_cast<int16_t>(std::sqrt(static_cast<Ext>(i) * static_cast<Ext>(1.0 / 32767.0)) * static_cast<Ext>(32767.0));
                 }
                 return values;
             }();
@@ -255,7 +262,7 @@ namespace dx::audio {
             if (!speechSlot && sound < speech) {
                 return static_cast<Ext>(sound) / static_cast<Ext>(speech);
             }
-            return 1.0L;
+            return static_cast<Ext>(1.0);
         }
 
         float sinTab(int32_t angle)
@@ -383,7 +390,7 @@ namespace dx::audio {
                 return voice.volume;
             }
             Ext distance = static_cast<Ext>(std::sqrt(static_cast<double>(squaredDistance(voice.location, s.viewer))));
-            return static_cast<float>((1.0L - distance / static_cast<Ext>(voice.radius)) * static_cast<Ext>(voice.volume));
+            return static_cast<float>((static_cast<Ext>(1.0) - distance / static_cast<Ext>(voice.radius)) * static_cast<Ext>(voice.volume));
         }
 
         void refreshGains(State& s, Voice& voice)
@@ -492,7 +499,7 @@ namespace dx::audio {
                 if (s.requested) {
                     s.musicFade -= s.fadeSpeed / static_cast<float>(s.rate);
                 }
-                int32_t master = static_cast<int32_t>(static_cast<Ext>(std::max(s.musicFade, 0.0f)) * static_cast<Ext>(s.musicVolume) * 127.0L);
+                int32_t master = static_cast<int32_t>(static_cast<Ext>(std::max(s.musicFade, 0.0f)) * static_cast<Ext>(s.musicVolume) * static_cast<Ext>(127.0));
                 float gain = static_cast<float>(master * master) / 16129.0f;
                 out[i * 2] += s.scratch[i * 2] * gain;
                 out[i * 2 + 1] += s.scratch[i * 2 + 1] * gain;
@@ -579,7 +586,7 @@ namespace dx::audio {
                 if (s.oggRequested) {
                     s.oggFade -= s.oggFadeSpeed / static_cast<float>(s.rate);
                 }
-                int32_t master = static_cast<int32_t>(static_cast<Ext>(std::max(s.oggFade, 0.0f)) * static_cast<Ext>(s.musicVolume) * 127.0L);
+                int32_t master = static_cast<int32_t>(static_cast<Ext>(std::max(s.oggFade, 0.0f)) * static_cast<Ext>(s.musicVolume) * static_cast<Ext>(127.0));
                 float gain = static_cast<float>(master * master) / 16129.0f;
                 out[i * 2] += s.scratch[i * 2] * gain;
                 out[i * 2 + 1] += s.scratch[i * 2 + 1] * gain;
@@ -718,22 +725,38 @@ namespace dx::audio {
         void updateAmbient(State& s, World* world, bool realtime)
         {
             if (realtime) {
-                for (UObject* actor : world->actors) {
-                    if (!actor || actor->destroyed || !actor->data) {
-                        continue;
+                const size_t firstDyn = std::min(world->firstDynamicActor, world->actors.size());
+                if (s.ambientLevel != world->level || s.ambientFirstDynamic != firstDyn) {
+                    s.staticAmbientActors.clear();
+                    for (size_t i = 0; i < firstDyn; i++) {
+                        UObject* actor = world->actors[i];
+                        if (actor && !actor->destroyed && actor->data && actor::AmbientSound(actor)) {
+                            s.staticAmbientActors.push_back(actor);
+                        }
                     }
-                    USound* sound = cast<USound>(actor::AmbientSound(actor));
-                    if (!sound) {
-                        continue;
+                    s.ambientLevel = world->level;
+                    s.ambientFirstDynamic = firstDyn;
+                }
+                auto checkActor = [&](UObject* actor) {
+                    if (!actor || actor->destroyed || !actor->data) {
+                        return;
+                    }
+                    UObject* rawSound = actor::AmbientSound(actor);
+                    if (!rawSound) {
+                        return;
                     }
                     float radius = ambientRadius(actor::SoundRadius(actor));
-                    if (squaredDistance(actor::Location(actor), s.viewer) > static_cast<Ext>(radius) * static_cast<Ext>(radius) || ambientPlaying(s, actor)) {
-                        continue;
+                    if (squaredDistance(actor::Location(actor), s.viewer) > static_cast<Ext>(radius) * static_cast<Ext>(radius)) {
+                        return;
+                    }
+                    USound* sound = cast<USound>(rawSound);
+                    if (!sound || ambientPlaying(s, actor)) {
+                        return;
                     }
                     objects::ensureLoaded(sound);
                     std::shared_ptr<const DecodedSound> pcm = decode(sound);
                     if (!pcm) {
-                        continue;
+                        return;
                     }
                     float volume = static_cast<float>(static_cast<Ext>(actor::SoundVolume(actor)) * static_cast<Ext>(s.ambientFactor) * static_cast<Ext>(1.0 / 255.0));
                     float pitch = static_cast<float>(actor::SoundPitch(actor)) / 64.0f;
@@ -741,6 +764,12 @@ namespace dx::audio {
                     voice.loop = true;
                     voice.ambient = true;
                     addVoice(s, std::move(voice), false);
+                };
+                for (UObject* actor : s.staticAmbientActors) {
+                    checkActor(actor);
+                }
+                for (size_t i = firstDyn + (world->frame & 3u); i < world->actors.size(); i += 4) {
+                    checkActor(world->actors[i]);
                 }
             }
             float time = world->levelInfo && world->levelInfo->data ? levelinfo::TimeSeconds(world->levelInfo) : world->timeSeconds;
@@ -759,7 +788,7 @@ namespace dx::audio {
                     voice.stopping = true;
                     continue;
                 }
-                float brightness = static_cast<float>(2.0L * (static_cast<Ext>(actor::SoundVolume(actor)) * static_cast<Ext>(s.ambientFactor) * static_cast<Ext>(1.0 / 255.0)));
+                float brightness = static_cast<float>(static_cast<Ext>(2.0) * (static_cast<Ext>(actor::SoundVolume(actor)) * static_cast<Ext>(s.ambientFactor) * static_cast<Ext>(1.0 / 255.0)));
                 voice.volume = ambientBrightness(actor, brightness, time);
                 voice.radius = radius;
                 voice.pitch = static_cast<float>(actor::SoundPitch(actor)) / 64.0f;
@@ -954,17 +983,17 @@ namespace dx::audio {
         float up = project(axes.zAxis);
         float forward = project(axes.xAxis);
         Ext angle = static_cast<Ext>(static_cast<float>(std::atan2(static_cast<double>(right), static_cast<double>(std::fabs(forward)))));
-        float center = static_cast<float>(0.1L * static_cast<Ext>(radius));
+        float center = static_cast<float>(static_cast<Ext>(0.1) * static_cast<Ext>(radius));
         Ext sum = static_cast<Ext>(up) * static_cast<Ext>(up) + static_cast<Ext>(right) * static_cast<Ext>(right) + static_cast<Ext>(forward) * static_cast<Ext>(forward);
         float sizeSquared = static_cast<float>(sum);
         Ext size = static_cast<Ext>(std::sqrt(static_cast<double>(sum)));
         if (static_cast<Ext>(center) * static_cast<Ext>(center) > static_cast<Ext>(sizeSquared)) {
             angle = size / static_cast<Ext>(center) * angle;
         }
-        Ext pan = angle * static_cast<Ext>(28671.125f) * static_cast<Ext>(0.3183098861837907) + 16383.0L;
+        Ext pan = angle * static_cast<Ext>(28671.125f) * static_cast<Ext>(0.3183098861837907) + static_cast<Ext>(16383.0);
         Placement placement;
         placement.pan = std::clamp(static_cast<int32_t>(pan), 0, MaxPan);
-        placement.attenuation = static_cast<float>(std::clamp(1.0L - size / static_cast<Ext>(radius), 0.0L, 1.0L));
+        placement.attenuation = static_cast<float>(std::clamp(static_cast<Ext>(1.0) - size / static_cast<Ext>(radius), static_cast<Ext>(0.0), static_cast<Ext>(1.0)));
         return placement;
     }
 
@@ -973,13 +1002,13 @@ namespace dx::audio {
         float soundLevel = static_cast<float>(static_cast<Ext>(sound) * static_cast<Ext>(1.0 / 255.0));
         Ext speechLevel = static_cast<Ext>(speech) * static_cast<Ext>(1.0 / 255.0);
         Ext loudest = static_cast<Ext>(soundLevel) < speechLevel ? speechLevel : static_cast<Ext>(soundLevel);
-        return static_cast<int32_t>(loudest * 127.0L);
+        return static_cast<int32_t>(loudest * static_cast<Ext>(127.0));
     }
 
     int32_t voiceVolume(float attenuation, float obstruction, uint8_t sound, uint8_t speech, bool speechSlot, float volume)
     {
-        Ext clear = std::max(1.0L - static_cast<Ext>(obstruction + obstruction), static_cast<Ext>(0.33));
-        Ext level = clear * static_cast<Ext>(attenuation) * categoryScale(sound, speech, speechSlot) * static_cast<Ext>(volume) * 32767.0L;
+        Ext clear = std::max(static_cast<Ext>(1.0) - static_cast<Ext>(obstruction + obstruction), static_cast<Ext>(0.33));
+        Ext level = clear * static_cast<Ext>(attenuation) * categoryScale(sound, speech, speechSlot) * static_cast<Ext>(volume) * static_cast<Ext>(32767.0);
         int32_t value = std::clamp(static_cast<int32_t>(level), 0, 32767);
         return std::max(value, 128);
     }
@@ -1000,7 +1029,7 @@ namespace dx::audio {
     {
         Vector direction = (source - listener).normal();
         Ext along = static_cast<Ext>(direction.z) * static_cast<Ext>(velocity.z) + static_cast<Ext>(direction.y) * static_cast<Ext>(velocity.y) + static_cast<Ext>(direction.x) * static_cast<Ext>(velocity.x);
-        return static_cast<float>(std::clamp(1.0L - along / static_cast<Ext>(speed), 0.5L, 2.0L));
+        return static_cast<float>(std::clamp(static_cast<Ext>(1.0) - along / static_cast<Ext>(speed), static_cast<Ext>(0.5), static_cast<Ext>(2.0)));
     }
 
     uint32_t voiceStep(uint32_t sampleRate, float pitch, float doppler, uint32_t outputRate)
@@ -1033,20 +1062,20 @@ namespace dx::audio {
             lines.clear();
             return;
         }
-        Ext bend = 1.0L - std::cos(static_cast<Ext>(settings.cutoff) * static_cast<Ext>(6.282f) / static_cast<Ext>(rate));
-        smoothing = static_cast<float>(std::sqrt((bend + 2.0L) * bend) - bend);
-        keep = static_cast<float>(1.0L - static_cast<Ext>(smoothing));
+        Ext bend = static_cast<Ext>(1.0) - std::cos(static_cast<Ext>(settings.cutoff) * static_cast<Ext>(6.282f) / static_cast<Ext>(rate));
+        smoothing = static_cast<float>(std::sqrt((bend + static_cast<Ext>(2.0)) * bend) - bend);
+        keep = static_cast<float>(static_cast<Ext>(1.0) - static_cast<Ext>(smoothing));
         volume = settings.volume;
         for (size_t i = 0; i < 6; i++) {
             float delay = settings.delay[i] == 0.0f ? 0.001f : settings.delay[i];
-            Ext amount = 1.0L - static_cast<Ext>(settings.gain[i]);
-            if (amount == 1.0L) {
+            Ext amount = static_cast<Ext>(1.0) - static_cast<Ext>(settings.gain[i]);
+            if (amount == static_cast<Ext>(1.0)) {
                 amount = static_cast<Ext>(0.999f);
             }
             delays[i] = static_cast<size_t>(static_cast<Ext>(rate) * static_cast<Ext>(delay));
             direct[i] = static_cast<float>(-amount);
             feedback[i] = static_cast<float>(amount);
-            through[i] = static_cast<float>(1.0L - amount * amount);
+            through[i] = static_cast<float>(static_cast<Ext>(1.0) - amount * amount);
         }
         lines.assign(3 * ReverbFrames * 2, 0.0f);
         lowpass.fill(0.0f);
@@ -1249,6 +1278,9 @@ namespace dx::audio {
             s.presentActors.clear();
             s.presentVersion = ~0ull;
             s.presentLevel = nullptr;
+            s.staticAmbientActors.clear();
+            s.ambientLevel = nullptr;
+            s.ambientFirstDynamic = 0;
             std::lock_guard<std::mutex> lock(s.mutex);
             for (Voice& voice : s.voices) {
                 if (voice.ambient) {

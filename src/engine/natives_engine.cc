@@ -465,6 +465,14 @@ namespace dx {
             size_t slot = *index >= 0 && static_cast<size_t>(*index) < count() ? static_cast<size_t>(*index) : 0;
             size_t limit = count();
             size_t scanned = 0;
+            if (World::useCyclePawnIndex && cls) {
+                vm::iterate(stack, [&]() {
+                    *out = World::current ? world().nextCycledActor(cls, slot, limit, scanned) : nullptr;
+                    *index = static_cast<int32_t>(slot);
+                    return *out != nullptr;
+                });
+                return;
+            }
             vm::iterate(stack, [&]() {
                 *out = nullptr;
                 limit = std::min(limit, count());
@@ -1001,9 +1009,13 @@ namespace dx {
         {
             vm::finish(stack);
             float last = 0;
-            uint8_t* address = self->propertyAddress(Name("LastRenderTime"));
-            if (address && World::current) {
-                last = std::max(world().timeSeconds - *reinterpret_cast<float*>(address), 0.0f);
+            if (World::current && self->data && self->hasClassBit(CLS_Actor) && offsets_actor.LastRenderTime != 0) {
+                last = std::max(world().timeSeconds - actor::LastRenderTime(self), 0.0f);
+            } else if (World::current) {
+                static const Name nameLastRenderTime("LastRenderTime");
+                if (uint8_t* address = self->propertyAddress(nameLastRenderTime)) {
+                    last = std::max(world().timeSeconds - *reinterpret_cast<float*>(address), 0.0f);
+                }
             }
             vm::ret<float>(result, last);
         }

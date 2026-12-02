@@ -26,6 +26,7 @@ namespace dx {
         static int32_t rectMaxCoverSeq(const std::vector<int32_t>& seq, int32_t tileCols, int32_t tileRows, int32_t columns, int32_t rowCount, int32_t x0, int32_t y0, int32_t x1, int32_t y1);
         void exportTileCover(std::vector<int32_t>& outSeq, int32_t& outTileCols, int32_t& outTileRows, int32_t& outColumns, int32_t& outRowCount);
         bool polygonVisible(const ScreenPoint* points, int32_t count, std::vector<ScreenSpan>* visible) const;
+        bool testAndCoverPolygon(const ScreenPoint* points, int32_t count, int32_t coverSeq);
         void occlude(const ScreenPoint* points, int32_t count, int32_t coverSeq = 0x7fffffff);
 
     private:

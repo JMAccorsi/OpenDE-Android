@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <exception>
 #include <vector>
 
@@ -91,6 +92,22 @@ namespace dx {
         frame++;
     }
 
+    void TextureCache::prepareProcedural(double nextTime)
+    {
+        const uint64_t targetFrame = frame + 1;
+        for (auto& [texture, ring] : proceduralRings) {
+            if (!texture || ring.preparedFrame == targetFrame) {
+                continue;
+            }
+            if (proceduralFrames[texture] == targetFrame) {
+                continue;
+            }
+            ring.preparedRgba.clear();
+            ring.preparedChanged = procedural.update(texture, nextTime, ring.preparedRgba, ring.preparedWidth, ring.preparedHeight);
+            ring.preparedFrame = targetFrame;
+        }
+    }
+
     UTexture* TextureCache::animated(UTexture* texture)
     {
         if (!texture || !texture->data || !texture::AnimNext(texture)) {
@@ -160,14 +177,24 @@ namespace dx {
                 return &it->second;
             }
             lastFrame = frame;
-            proceduralRgba.clear();
+            const std::vector<uint8_t>* rgbaPtr = &proceduralRgba;
             uint32_t width = 0;
             uint32_t height = 0;
-            bool changed = procedural.update(texture, time, proceduralRgba, width, height);
-            if (it != textures.end() && !changed) {
-                return &it->second;
+            if (auto ringIt = proceduralRings.find(texture); ringIt != proceduralRings.end() && ringIt->second.preparedFrame == frame) {
+                if (it != textures.end() && !ringIt->second.preparedChanged) {
+                    return &it->second;
+                }
+                rgbaPtr = &ringIt->second.preparedRgba;
+                width = ringIt->second.preparedWidth;
+                height = ringIt->second.preparedHeight;
+            } else {
+                proceduralRgba.clear();
+                bool changed = procedural.update(texture, time, proceduralRgba, width, height);
+                if (it != textures.end() && !changed) {
+                    return &it->second;
+                }
             }
-            if (proceduralRgba.empty()) {
+            if (rgbaPtr->empty()) {
                 return it != textures.end() ? &it->second : nullptr;
             }
             GLTextureInfo& info = textures[texture];
@@ -203,9 +230,9 @@ namespace dx {
             glBindTexture(GL_TEXTURE_2D, info.id);
             boundChanged = true;
             if (slotAllocated && sameFormat) {
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height), GL_RGBA, GL_UNSIGNED_BYTE, proceduralRgba.data());
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height), GL_RGBA, GL_UNSIGNED_BYTE, rgbaPtr->data());
             } else {
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE, proceduralRgba.data());
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgbaPtr->data());
                 info.smooth = true;
                 info.levels = 1;
                 setParameters(true, 1, trilinear, anisotropy);
@@ -225,13 +252,12 @@ namespace dx {
         if (!texture) {
             return nullptr;
         }
+        if (auto it = maskedTextures.find(texture); it != maskedTextures.end()) {
+            return it->second.id ? &it->second : nullptr;
+        }
         objects::ensureLoaded(texture);
         if (texture->masked() || texture->format() != 0 || ProceduralTextures::isProcedural(texture) || !texture->decodable()) {
             return get(texture);
-        }
-        auto it = maskedTextures.find(texture);
-        if (it != maskedTextures.end()) {
-            return it->second.id ? &it->second : nullptr;
         }
         GLTextureInfo& info = maskedTextures[texture];
         return upload(texture, info, true) ? &info : nullptr;

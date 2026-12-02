@@ -378,6 +378,7 @@ namespace dx {
 
     SceneRenderer::~SceneRenderer()
     {
+        waitAsyncProcedural();
         flushLevel();
     }
 
@@ -399,6 +400,7 @@ namespace dx {
 
     void SceneRenderer::flushLevel()
     {
+        waitAsyncProcedural();
         if (levelData.vao) {
             device->deleteStatic(levelData.vao);
         }
@@ -415,6 +417,26 @@ namespace dx {
         }
         lights.clear();
         nonStaticLights.clear();
+        dynamicLightCandidates.clear();
+        coronaLightCandidates.clear();
+        volumetricLightCandidates.clear();
+        staticLightActors.clear();
+        staticDynamicLightCandidates.clear();
+        staticCoronaLightCandidates.clear();
+        staticVolumetricLightCandidates.clear();
+        placedDynamicActors.clear();
+        staticGatherActors.clear();
+        placedDynamicGatherActors.clear();
+        staticGatherLevel = nullptr;
+        staticGatherFirstDyn = 0;
+        staticLightPrepared.clear();
+        staticLightColors.clear();
+        staticAnimatedLightIndices.clear();
+        staticSkyActors.clear();
+        staticLightLevel = nullptr;
+        staticLightFirstDyn = 0;
+        staticSkyZoneIndex = 0;
+        staticLightLevelBrightness = -1.0f;
         lightPrepared.clear();
         lightColors.clear();
         for (size_t i = 0; i < 2; i++) {
@@ -423,6 +445,11 @@ namespace dx {
             }
         }
         levelData = LevelData {};
+        moverMirrorActorSource = nullptr;
+        moverMirrorCandidates.clear();
+        for (auto& entry : visibilityCache) {
+            entry.visibility.reset();
+        }
         touchedBatches.clear();
         device->flushCanvas();
         device->clearTextures();
@@ -452,8 +479,29 @@ namespace dx {
         return device->canvas();
     }
 
+    void SceneRenderer::beginAsyncProcedural(double nextTime)
+    {
+        if (proceduralAsyncActive) {
+            worker.wait();
+            proceduralAsyncActive = false;
+        }
+        proceduralAsyncActive = true;
+        worker.run([this, nextTime]() {
+            device->prepareProceduralTextures(nextTime);
+        });
+    }
+
+    void SceneRenderer::waitAsyncProcedural()
+    {
+        if (proceduralAsyncActive) {
+            worker.wait();
+            proceduralAsyncActive = false;
+        }
+    }
+
     void SceneRenderer::beginFrame(int width, int height)
     {
+        waitAsyncProcedural();
         frameStats = {};
         if (!timeSet) {
             double now = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) / 1e6;
@@ -482,6 +530,13 @@ namespace dx {
         device->flushCanvas();
         device->setBlend(BlendMode::Opaque);
         device->frameCounters(frameStats.drawCalls, frameStats.triangles, frameStats.lightmapUploads);
+        device->canvasCounters(
+            frameStats.canvasBatches,
+            frameStats.canvasVerts,
+            frameStats.canvasSamplerSwitches,
+            frameStats.canvasScissorSwitches,
+            frameStats.canvasTexSwitches,
+            frameStats.canvasStateSwitches);
     }
 
     void SceneRenderer::applyBrightness(float brightness)
@@ -654,6 +709,53 @@ namespace dx {
 
     void SceneRenderer::occludeView(View& view, const std::vector<ScreenSpan>* open)
     {
+        int32_t spanWidth = viewportWidth;
+        int32_t spanHeight = viewportHeight;
+#ifdef __ANDROID__
+        if (spanWidth > 256 || spanHeight > 128) {
+            float scale = std::min(256.0f / static_cast<float>(spanWidth), 128.0f / static_cast<float>(spanHeight));
+            spanWidth = std::max(64, static_cast<int32_t>(std::round(static_cast<float>(spanWidth) * scale)));
+            spanHeight = std::max(48, static_cast<int32_t>(std::round(static_cast<float>(spanHeight) * scale)));
+        }
+#endif
+        view.spanWidth = spanWidth;
+        view.spanHeight = spanHeight;
+        VisibilityCacheEntry key;
+        if (bspVisibilityCache) {
+            const Vector& eye = view.location;
+            const Coords& axes = view.axes;
+            key.camera = { eye.x, eye.y, eye.z,
+                axes.xAxis.x, axes.xAxis.y, axes.xAxis.z, axes.yAxis.x, axes.yAxis.y, axes.yAxis.z,
+                axes.zAxis.x, axes.zAxis.y, axes.zAxis.z, view.tanHalfWidth, view.tanHalfHeight };
+            for (int32_t i = 0; i < view.clipCount; ++i) {
+                const Plane& plane = view.clipPlanes[static_cast<size_t>(i)];
+                const size_t offset = 14 + static_cast<size_t>(i) * 4;
+                key.camera[offset] = plane.x;
+                key.camera[offset + 1] = plane.y;
+                key.camera[offset + 2] = plane.z;
+                key.camera[offset + 3] = plane.w;
+            }
+            key.zones = view.zoneMask;
+            key.width = spanWidth;
+            key.height = spanHeight;
+            key.recursion = view.recursion;
+            key.clipCount = view.clipCount;
+            key.backdrop = levelData.hasBackdrop;
+            key.restricted = open != nullptr;
+            for (const auto& entry : visibilityCache) {
+                if (!entry.visibility || entry.zones != key.zones || entry.width != key.width || entry.height != key.height
+                    || entry.recursion != key.recursion || entry.clipCount != key.clipCount || entry.backdrop != key.backdrop
+                    || entry.restricted != key.restricted || entry.camera != key.camera) {
+                    continue;
+                }
+                if (!open || std::equal(open->begin(), open->end(), entry.open.begin(), entry.open.end(), [](const ScreenSpan& a, const ScreenSpan& b) {
+                        return a.y == b.y && a.x0 == b.x0 && a.x1 == b.x1;
+                    })) {
+                    view.visibility = entry.visibility;
+                    return;
+                }
+            }
+        }
         std::shared_ptr<ViewVisibility> visibility;
         for (const auto& entry : visibilityPool) {
             if (entry.use_count() == 1) {
@@ -684,17 +786,6 @@ namespace dx {
         if (!model || model->nodes.empty()) {
             return;
         }
-        int32_t spanWidth = viewportWidth;
-        int32_t spanHeight = viewportHeight;
-#ifdef __ANDROID__
-        if (spanWidth > 256 || spanHeight > 128) {
-            float scale = std::min(256.0f / static_cast<float>(spanWidth), 128.0f / static_cast<float>(spanHeight));
-            spanWidth = std::max(64, static_cast<int32_t>(std::round(static_cast<float>(spanWidth) * scale)));
-            spanHeight = std::max(48, static_cast<int32_t>(std::round(static_cast<float>(spanHeight) * scale)));
-        }
-#endif
-        view.spanWidth = spanWidth;
-        view.spanHeight = spanHeight;
         if (open) {
             spans.reset(spanWidth, spanHeight, *open);
         } else {
@@ -708,10 +799,15 @@ namespace dx {
         float scaleY = halfHeight / view.tanHalfHeight;
         float guardWidth = view.tanHalfWidth * 1.02f;
         float guardHeight = view.tanHalfHeight * 1.02f;
-        std::array<Plane, 13> planes;
+        struct FrustumPlane {
+            float x, y, z, w;
+            float ax, ay, az;
+        };
+        std::array<FrustumPlane, 13> planes;
         int32_t planeCount = 0;
         auto addPlane = [&](const Vector& normal, const Vector& point) {
-            planes[static_cast<size_t>(planeCount++)] = { normal.x, normal.y, normal.z, -normal.dot(point) };
+            planes[static_cast<size_t>(planeCount++)] = { normal.x, normal.y, normal.z, -normal.dot(point),
+                std::abs(normal.x), std::abs(normal.y), std::abs(normal.z) };
         };
         addPlane(axes.xAxis, eye + axes.xAxis * sceneNearPlane);
         addPlane(axes.xAxis * guardWidth - axes.yAxis, eye);
@@ -719,36 +815,39 @@ namespace dx {
         addPlane(axes.xAxis * guardHeight - axes.zAxis, eye);
         addPlane(axes.xAxis * guardHeight + axes.zAxis, eye);
         for (int32_t i = 0; i < view.clipCount; i++) {
-            planes[static_cast<size_t>(planeCount++)] = view.clipPlanes[static_cast<size_t>(i)];
+            const Plane& cp = view.clipPlanes[static_cast<size_t>(i)];
+            planes[static_cast<size_t>(planeCount++)] = { cp.x, cp.y, cp.z, cp.w,
+                std::abs(cp.x), std::abs(cp.y), std::abs(cp.z) };
         }
-        auto distance = [](const Plane& plane, const Vector& point) {
+        auto distance = [](const FrustumPlane& plane, const Vector& point) {
             return plane.x * point.x + plane.y * point.y + plane.z * point.z + plane.w;
         };
         const Vector scaledY = axes.yAxis * scaleX;
         const Vector scaledZ = axes.zAxis * scaleY;
+        const float eyeDotX = eye.dot(axes.xAxis);
+        const float eyeDotY = eye.dot(scaledY);
+        const float eyeDotZ = eye.dot(scaledZ);
+        const Vector absF { std::abs(axes.xAxis.x), std::abs(axes.xAxis.y), std::abs(axes.xAxis.z) };
+        const Vector absR { std::abs(scaledY.x), std::abs(scaledY.y), std::abs(scaledY.z) };
+        const Vector absU { std::abs(scaledZ.x), std::abs(scaledZ.y), std::abs(scaledZ.z) };
         auto project = [&](const Vector& point) {
-            Vector delta = point - eye;
-            const float invF = 1.0f / delta.dot(axes.xAxis);
-            return ScreenPoint { halfWidth + delta.dot(scaledY) * invF, halfHeight - delta.dot(scaledZ) * invF };
+            const float invF = 1.0f / (point.dot(axes.xAxis) - eyeDotX);
+            return ScreenPoint { halfWidth + (point.dot(scaledY) - eyeDotY) * invF, halfHeight - (point.dot(scaledZ) - eyeDotZ) * invF };
         };
-        auto boxVisible = [&](const BoundingBox& box, uint32_t& planeMask) {
+        auto boxVisible = [&](const Vector& boundCenter, const Vector& boundExtent, uint32_t& planeMask) {
             uint32_t mask = planeMask;
             uint32_t iter = mask;
             while (iter != 0) {
                 const int32_t p = std::countr_zero(iter);
                 const uint32_t bit = 1u << static_cast<uint32_t>(p);
                 iter &= iter - 1;
-                const Plane& plane = planes[static_cast<size_t>(p)];
-                const float px = plane.x >= 0 ? box.max.x : box.min.x;
-                const float py = plane.y >= 0 ? box.max.y : box.min.y;
-                const float pz = plane.z >= 0 ? box.max.z : box.min.z;
-                if (plane.x * px + plane.y * py + plane.z * pz + plane.w < 0) {
+                const FrustumPlane& plane = planes[static_cast<size_t>(p)];
+                const float d = plane.x * boundCenter.x + plane.y * boundCenter.y + plane.z * boundCenter.z + plane.w;
+                const float r = plane.ax * boundExtent.x + plane.ay * boundExtent.y + plane.az * boundExtent.z;
+                if (d + r < 0.0f) {
                     return false;
                 }
-                const float nx = plane.x >= 0 ? box.min.x : box.max.x;
-                const float ny = plane.y >= 0 ? box.min.y : box.max.y;
-                const float nz = plane.z >= 0 ? box.min.z : box.max.z;
-                if (plane.x * nx + plane.y * ny + plane.z * nz + plane.w >= 0) {
+                if (d - r >= 0.0f) {
                     mask &= ~bit;
                 }
             }
@@ -756,56 +855,43 @@ namespace dx {
             if (!spans.hasCoverage()) {
                 return true;
             }
-            const float dx0 = box.min.x - eye.x;
-            const float dx1 = box.max.x - eye.x;
-            const float dy0 = box.min.y - eye.y;
-            const float dy1 = box.max.y - eye.y;
-            const float dz0 = box.min.z - eye.z;
-            const float dz1 = box.max.z - eye.z;
-            const float fx0 = dx0 * axes.xAxis.x;
-            const float fx1 = dx1 * axes.xAxis.x;
-            const float fy0 = dy0 * axes.xAxis.y;
-            const float fy1 = dy1 * axes.xAxis.y;
-            const float fz0 = dz0 * axes.xAxis.z;
-            const float fz1 = dz1 * axes.xAxis.z;
-            const float minF = std::min(fx0, fx1) + std::min(fy0, fy1) + std::min(fz0, fz1);
+            const float cx = boundCenter.x - eye.x;
+            const float cy = boundCenter.y - eye.y;
+            const float cz = boundCenter.z - eye.z;
+            const float ex = boundExtent.x;
+            const float ey = boundExtent.y;
+            const float ez = boundExtent.z;
+            const float midF = cx * axes.xAxis.x + cy * axes.xAxis.y + cz * axes.xAxis.z;
+            const float radF = ex * absF.x + ey * absF.y + ez * absF.z;
+            const float minF = midF - radF;
             if (minF < sceneNearPlane) {
                 return spans.rectVisible(0, 0, spanWidth, spanHeight);
             }
-            const float maxF = std::max(fx0, fx1) + std::max(fy0, fy1) + std::max(fz0, fz1);
-            const float rx0 = dx0 * scaledY.x;
-            const float rx1 = dx1 * scaledY.x;
-            const float ry0 = dy0 * scaledY.y;
-            const float ry1 = dy1 * scaledY.y;
-            const float rz0 = dz0 * scaledY.z;
-            const float rz1 = dz1 * scaledY.z;
-            const float minR = std::min(rx0, rx1) + std::min(ry0, ry1) + std::min(rz0, rz1);
-            const float maxR = std::max(rx0, rx1) + std::max(ry0, ry1) + std::max(rz0, rz1);
-            const float ux0 = dx0 * scaledZ.x;
-            const float ux1 = dx1 * scaledZ.x;
-            const float uy0 = dy0 * scaledZ.y;
-            const float uy1 = dy1 * scaledZ.y;
-            const float uz0 = dz0 * scaledZ.z;
-            const float uz1 = dz1 * scaledZ.z;
-            const float minU = std::min(ux0, ux1) + std::min(uy0, uy1) + std::min(uz0, uz1);
-            const float maxU = std::max(ux0, ux1) + std::max(uy0, uy1) + std::max(uz0, uz1);
+            const float maxF = midF + radF;
+            const float midR = cx * scaledY.x + cy * scaledY.y + cz * scaledY.z;
+            const float radR = ex * absR.x + ey * absR.y + ez * absR.z;
+            const float minR = midR - radR;
+            const float maxR = midR + radR;
+            const float midU = cx * scaledZ.x + cy * scaledZ.y + cz * scaledZ.z;
+            const float radU = ex * absU.x + ey * absU.y + ez * absU.z;
+            const float minU = midU - radU;
+            const float maxU = midU + radU;
             const float invMinF = 1.0f / minF;
             const float invMaxF = 1.0f / maxF;
             const float minRelX = minR < 0.0f ? minR * invMinF : minR * invMaxF;
             const float maxRelX = maxR > 0.0f ? maxR * invMinF : maxR * invMaxF;
             const float minRelY = minU < 0.0f ? minU * invMinF : minU * invMaxF;
             const float maxRelY = maxU > 0.0f ? maxU * invMinF : maxU * invMaxF;
-            const float left = std::clamp(halfWidth + minRelX, -1.0f, static_cast<float>(spanWidth) + 1.0f);
-            const float right = std::clamp(halfWidth + maxRelX, -1.0f, static_cast<float>(spanWidth) + 1.0f);
-            const float top = std::clamp(halfHeight - maxRelY, -1.0f, static_cast<float>(spanHeight) + 1.0f);
-            const float bottom = std::clamp(halfHeight - minRelY, -1.0f, static_cast<float>(spanHeight) + 1.0f);
-            return spans.rectVisible(static_cast<int32_t>(std::floor(left)) - 1, static_cast<int32_t>(std::floor(top)) - 1, static_cast<int32_t>(std::ceil(right)) + 1, static_cast<int32_t>(std::ceil(bottom)) + 1);
+            const float left = std::clamp(halfWidth + minRelX, 0.0f, static_cast<float>(spanWidth));
+            const float right = std::clamp(halfWidth + maxRelX, 0.0f, static_cast<float>(spanWidth));
+            const float top = std::clamp(halfHeight - maxRelY, 0.0f, static_cast<float>(spanHeight));
+            const float bottom = std::clamp(halfHeight - minRelY, 0.0f, static_cast<float>(spanHeight));
+            return spans.rectVisible(static_cast<int32_t>(left) - 1, static_cast<int32_t>(top) - 1, static_cast<int32_t>(right) + 2, static_cast<int32_t>(bottom) + 2);
         };
         bool mirrorsActive = view.recursion < MaxFrameRecursion - 1;
         const OccNode* occNodes = levelData.occNodes.data();
         const size_t nodeCount = levelData.occNodes.size();
         const Vector* occPoints = levelData.occPoints.data();
-        const BoundingBox* nodeBounds = model->nodeBounds.data();
         const size_t leafCount = model->leaves.size();
         int32_t sequence = 0;
         Vector clipA[64];
@@ -815,7 +901,7 @@ namespace dx {
         std::vector<int32_t>& pendingCounts = scratchPendingCounts;
         pendingPoints.clear();
         pendingCounts.clear();
-        auto processPolygon = [&](int32_t index, uint32_t planeMask) {
+        auto processPolygon = [&](int32_t index, uint32_t planeMask, bool singlePlane) {
             const OccNode& node = occNodes[static_cast<size_t>(index)];
             if (node.polyCount < 3 || !(view.zoneMask & node.emitZoneMask)) {
                 return;
@@ -838,7 +924,7 @@ namespace dx {
                 while (iter != 0 && count >= 3) {
                     const int32_t p = std::countr_zero(iter);
                     iter &= iter - 1;
-                    const Plane& plane = planes[static_cast<size_t>(p)];
+                    const FrustumPlane& plane = planes[static_cast<size_t>(p)];
                     bool allIn = true;
                     bool anyIn = false;
                     for (int32_t i = 0; i < count; i++) {
@@ -883,6 +969,15 @@ namespace dx {
                 screen[i] = project(polyVerts[i]);
             }
             const int32_t mirror = mirrorsActive && (flags & PF_Mirrored) ? static_cast<int32_t>(node.mirror) : -1;
+            const bool occluder = mirror >= 0 || backdrop || !(flags & (PF_Masked | PF_Translucent | PF_Modulated | PF_Invisible | PF_Portal));
+            if (singlePlane && mirror < 0 && !backdrop && occluder && (side > 0 || twoSided)) {
+                if (!spans.testAndCoverPolygon(screen, count, sequence + 1)) {
+                    return;
+                }
+                visibility->nodes.push_back(index);
+                visibility->nodeSequence.push_back(sequence++);
+                return;
+            }
             scratchSpans.clear();
             if (!spans.polygonVisible(screen, count, (mirror >= 0 || backdrop) ? &scratchSpans : nullptr)) {
                 return;
@@ -895,7 +990,6 @@ namespace dx {
             } else if (backdrop) {
                 visibility->backdropSpans.insert(visibility->backdropSpans.end(), scratchSpans.begin(), scratchSpans.end());
             }
-            const bool occluder = mirror >= 0 || backdrop || !(flags & (PF_Masked | PF_Translucent | PF_Modulated | PF_Invisible | PF_Portal));
             if (occluder && (side > 0 || twoSided)) {
                 pendingCounts.push_back(backdrop ? -count : count);
                 pendingPoints.insert(pendingPoints.end(), screen, screen + count);
@@ -919,7 +1013,7 @@ namespace dx {
             if (entry.stage == 0) {
                 const OccNode& node = occNodes[static_cast<size_t>(index)];
                 const bool zoneHidden = view.zoneMask != ~0ull && node.zoneMask && !(node.zoneMask & view.zoneMask);
-                if (zoneHidden || (node.renderBound >= 0 && !boxVisible(nodeBounds[static_cast<size_t>(node.renderBound)], planeMask))) {
+                if (zoneHidden || (node.hasBound && !boxVisible(node.boundCenter, node.boundExtent, planeMask))) {
                     visibility->culled.emplace_back(index, sequence++);
                     continue;
                 }
@@ -927,19 +1021,35 @@ namespace dx {
                 const int32_t nearChild = front ? node.front : node.back;
                 const int32_t farChild = front ? node.back : node.front;
                 const int32_t farLeaf = node.leaf[front ? 0 : 1];
+                if (farChild > 0) {
+                    __builtin_prefetch(&occNodes[static_cast<size_t>(farChild)], 0, 0);
+                }
                 stack.push_back({ index, 1, planeMask, farChild, farLeaf });
                 if (nearChild > 0) {
+                    __builtin_prefetch(&occNodes[static_cast<size_t>(nearChild)], 0, 1);
                     stack.push_back({ nearChild, 0, planeMask, 0, -1 });
                 } else {
+                    if (node.polyCount >= 3) {
+                        __builtin_prefetch(occPoints + node.polyStart, 0, 1);
+                    }
                     visitLeaf(node.leaf[front ? 1 : 0]);
                 }
                 continue;
             }
             pendingPoints.clear();
             pendingCounts.clear();
+            const OccNode& headNode = occNodes[static_cast<size_t>(index)];
+            if (headNode.polyCount >= 3) {
+                __builtin_prefetch(occPoints + headNode.polyStart, 0, 1);
+            }
+            const int32_t firstNext = headNode.iPlane;
+            const bool singlePlane = (firstNext < 0 || firstNext == index);
             for (int32_t plane = index; plane >= 0 && static_cast<size_t>(plane) < nodeCount;) {
-                processPolygon(plane, planeMask);
                 const int32_t next = occNodes[static_cast<size_t>(plane)].iPlane;
+                if (next >= 0 && next != plane && static_cast<size_t>(next) < nodeCount) {
+                    __builtin_prefetch(&occNodes[static_cast<size_t>(next)], 0, 1);
+                }
+                processPolygon(plane, planeMask, singlePlane);
                 if (next == plane) {
                     break;
                 }
@@ -962,6 +1072,18 @@ namespace dx {
         if (!open) {
             spans.exportTileCover(visibility->tileCoverSeq, visibility->tileCols, visibility->tileRows, visibility->tileColumns, visibility->tileRowCount);
         }
+        if (bspVisibilityCache) {
+            auto& entry = visibilityCache[nextVisibilityCache];
+            std::swap(key.open, entry.open);
+            if (open) {
+                key.open.assign(open->begin(), open->end());
+            } else {
+                key.open.clear();
+            }
+            key.visibility = std::move(visibility);
+            entry = std::move(key);
+            nextVisibilityCache = (nextVisibilityCache + 1) % visibilityCache.size();
+        }
     }
 
     void SceneRenderer::gatherVisible(const View& view)
@@ -977,7 +1099,24 @@ namespace dx {
         UModel* model = levelData.model;
         const ViewVisibility& visibility = *view.visibility;
         for (size_t i = 0; i < visibility.nodes.size(); i++) {
-            nodeOrder[static_cast<size_t>(visibility.nodes[i])] = -visibility.nodeSequence[i];
+            if (i + 4 < visibility.nodes.size()) {
+                const size_t pfNode = static_cast<size_t>(visibility.nodes[i + 4]);
+                __builtin_prefetch(&model->nodes[pfNode], 0, 1);
+                __builtin_prefetch(&levelData.nodeEmitStart[pfNode], 0, 1);
+            }
+            const int32_t node = visibility.nodes[i];
+            const size_t nodeIdx = static_cast<size_t>(node);
+            nodeOrder[nodeIdx] = -visibility.nodeSequence[i];
+            levelData.nodeStamp[nodeIdx] = visibleStamp;
+            levelData.surfStamp[static_cast<size_t>(model->nodes[nodeIdx].surf)] = visibleStamp;
+            for (int32_t e = levelData.nodeEmitStart[nodeIdx]; e < levelData.nodeEmitStart[nodeIdx + 1]; e++) {
+                const NodeEmit& emit = levelData.nodeEmits[static_cast<size_t>(e)];
+                std::vector<std::array<int32_t, 3>>& ranges = levelData.batchRanges[static_cast<size_t>(emit.batch)];
+                if (ranges.empty()) {
+                    touchedBatches.push_back(emit.batch);
+                }
+                ranges.push_back({ emit.first, emit.count, node });
+            }
         }
         for (const auto& [leaf, sequence] : visibility.leaves) {
             leafOrder[static_cast<size_t>(leaf)] = -sequence;
@@ -988,18 +1127,6 @@ namespace dx {
             levelData.cullStamp[static_cast<size_t>(node)] = visibleStamp;
         }
         fallbackOrder = -visibility.endSequence - 1;
-        for (int32_t node : visibility.nodes) {
-            levelData.nodeStamp[static_cast<size_t>(node)] = visibleStamp;
-            levelData.surfStamp[static_cast<size_t>(model->nodes[static_cast<size_t>(node)].surf)] = visibleStamp;
-            for (int32_t e = levelData.nodeEmitStart[static_cast<size_t>(node)]; e < levelData.nodeEmitStart[static_cast<size_t>(node) + 1]; e++) {
-                const NodeEmit& emit = levelData.nodeEmits[static_cast<size_t>(e)];
-                std::vector<std::array<int32_t, 3>>& ranges = levelData.batchRanges[static_cast<size_t>(emit.batch)];
-                if (ranges.empty()) {
-                    touchedBatches.push_back(emit.batch);
-                }
-                ranges.push_back({ emit.first, emit.count, node });
-            }
-        }
     }
 
     bool SceneRenderer::sphereReachesVisible(const View& view, const Vector& center, float radius, int32_t knownLeaf)
@@ -1015,6 +1142,8 @@ namespace dx {
         std::vector<int32_t>& stack = scratchNodes;
         stack.clear();
         stack.push_back(0);
+        const bool useOcc = levelData.occNodes.size() == model->nodes.size();
+        const OccNode* occNodes = useOcc ? levelData.occNodes.data() : nullptr;
         for (int32_t budget = 256; !stack.empty(); budget--) {
             if (budget <= 0) {
                 return true;
@@ -1024,18 +1153,25 @@ namespace dx {
             if (levelData.cullStamp[static_cast<size_t>(index)] == visibleStamp) {
                 continue;
             }
-            const BspNode& node = model->nodes[static_cast<size_t>(index)];
-            float distance = node.plane.x * center.x + node.plane.y * center.y + node.plane.z * center.z - node.plane.w;
+            const Plane& plane = useOcc ? occNodes[static_cast<size_t>(index)].plane : model->nodes[static_cast<size_t>(index)].plane;
+            const int32_t front = useOcc ? occNodes[static_cast<size_t>(index)].front : model->nodes[static_cast<size_t>(index)].front;
+            const int32_t back = useOcc ? occNodes[static_cast<size_t>(index)].back : model->nodes[static_cast<size_t>(index)].back;
+            const int32_t leaf0 = useOcc ? occNodes[static_cast<size_t>(index)].leaf[0] : model->nodes[static_cast<size_t>(index)].leaf[0];
+            const int32_t leaf1 = useOcc ? occNodes[static_cast<size_t>(index)].leaf[1] : model->nodes[static_cast<size_t>(index)].leaf[1];
+            float distance = plane.x * center.x + plane.y * center.y + plane.z * center.z - plane.w;
             for (int32_t side = 1; side >= 0; side--) {
                 if (side ? distance <= -radius : distance >= radius) {
                     continue;
                 }
-                int32_t child = side ? node.front : node.back;
+                int32_t child = side ? front : back;
                 if (child > 0) {
+                    if (useOcc) {
+                        __builtin_prefetch(&occNodes[static_cast<size_t>(child)], 0, 1);
+                    }
                     stack.push_back(child);
                     continue;
                 }
-                int32_t touched = node.leaf[side];
+                int32_t touched = side ? leaf1 : leaf0;
                 if (touched >= 0 && static_cast<size_t>(touched) < levelData.leafStamp.size() && levelData.leafStamp[static_cast<size_t>(touched)] == visibleStamp) {
                     return true;
                 }
@@ -1148,7 +1284,10 @@ namespace dx {
             return false;
         }
 
-        const UModel* model = levelData.model;
+        if (levelData.occNodes.empty()) {
+            return false;
+        }
+        const OccNode* occNodes = levelData.occNodes.data();
         int32_t stack[128];
         int32_t sp = 0;
         stack[sp++] = 0;
@@ -1160,7 +1299,7 @@ namespace dx {
             if (levelData.cullStamp[static_cast<size_t>(index)] == visibleStamp) {
                 continue;
             }
-            const BspNode& node = model->nodes[static_cast<size_t>(index)];
+            const OccNode& node = occNodes[static_cast<size_t>(index)];
             const float distance = node.plane.x * center.x + node.plane.y * center.y + node.plane.z * center.z - node.plane.w;
             for (int32_t side = 1; side >= 0; side--) {
                 if (side ? distance <= -radius : distance >= radius) {
@@ -1658,7 +1797,14 @@ namespace dx {
             dst.iPlane = src.iPlane;
             dst.leaf[0] = src.leaf[0];
             dst.leaf[1] = src.leaf[1];
-            dst.renderBound = (src.renderBound >= 0 && static_cast<size_t>(src.renderBound) < model->nodeBounds.size() && model->nodeBounds[static_cast<size_t>(src.renderBound)].valid) ? src.renderBound : -1;
+            if (src.renderBound >= 0 && static_cast<size_t>(src.renderBound) < model->nodeBounds.size() && model->nodeBounds[static_cast<size_t>(src.renderBound)].valid) {
+                const BoundingBox& b = model->nodeBounds[static_cast<size_t>(src.renderBound)];
+                dst.boundCenter = (b.min + b.max) * 0.5f;
+                dst.boundExtent = (b.max - b.min) * 0.5f;
+                dst.hasBound = 1;
+            } else {
+                dst.hasBound = 0;
+            }
             dst.flags = (src.surf >= 0 && static_cast<size_t>(src.surf) < levelData.surfFlags.size()) ? levelData.surfFlags[static_cast<size_t>(src.surf)] : 0u;
             dst.mirror = static_cast<int16_t>(levelData.nodeMirror[i]);
             if (src.numVertices >= 3 && src.surf >= 0 && static_cast<size_t>(src.surf) < levelData.surfFlags.size() && dst.emitZoneMask != 0) {
@@ -1711,6 +1857,7 @@ namespace dx {
         device->setFrontFace(!view.mirrored);
         device->bindStatic(levelData.vao);
         if (!translucentPass) {
+            DX_TRACE_SCOPE("DX_BSPGather");
             gatherVisible(view);
             if (afterGather) {
                 afterGather();
@@ -1722,6 +1869,7 @@ namespace dx {
         bool skyActive = levelData.hasBackdrop;
         bool mirrorsActive = view.recursion < MaxFrameRecursion - 1;
         if (translucentPass) {
+            DX_TRACE_SCOPE("DX_BSPTranslucentPrepare");
             std::vector<TranslucentSurface>& surfaces = scratchTranslucentSurfaces;
             surfaces.clear();
             for (int32_t batchIdx : touchedBatches) {
@@ -1766,11 +1914,28 @@ namespace dx {
             });
             return;
         }
-        auto collectRanges = [&](int32_t index) {
-            std::vector<std::array<int32_t, 3>>& ranges = levelData.batchRanges[static_cast<size_t>(index)];
-            if (ranges.size() > 1) {
+        auto sortRanges = [](std::vector<std::array<int32_t, 3>>& ranges) {
+            const size_t n = ranges.size();
+            if (n <= 1) {
+                return;
+            }
+            if (n <= 16) {
+                for (size_t i = 1; i < n; ++i) {
+                    const auto key = ranges[i];
+                    size_t j = i;
+                    while (j > 0 && key < ranges[j - 1]) {
+                        ranges[j] = ranges[j - 1];
+                        --j;
+                    }
+                    ranges[j] = key;
+                }
+            } else {
                 std::sort(ranges.begin(), ranges.end());
             }
+        };
+        auto collectRanges = [&](int32_t index) {
+            std::vector<std::array<int32_t, 3>>& ranges = levelData.batchRanges[static_cast<size_t>(index)];
+            sortRanges(ranges);
             scratchFirsts.clear();
             scratchCounts.clear();
             for (const auto& [first, count, node] : ranges) {
@@ -1809,45 +1974,47 @@ namespace dx {
         scratchAllFirsts.clear();
         scratchAllCounts.clear();
         size_t totalPrebakedIndices = 0;
-        for (int32_t index : touchedBatches) {
-            const Batch& batch = levelData.batches[static_cast<size_t>(index)];
-            if (isTranslucentFlags(batch.polyFlags) || !(view.zoneMask & (1ull << (batch.zone & 63)))) {
-                continue;
-            }
-            if (mirrorsActive && (batch.polyFlags & PF_Mirrored)) {
-                continue;
-            }
-            std::vector<std::array<int32_t, 3>>& ranges = levelData.batchRanges[static_cast<size_t>(index)];
-            if (ranges.size() > 1) {
-                std::sort(ranges.begin(), ranges.end());
-            }
-            const int32_t rangeStart = static_cast<int32_t>(scratchAllFirsts.size());
-            for (const auto& [first, count, node] : ranges) {
-                if (static_cast<int32_t>(scratchAllFirsts.size()) > rangeStart && scratchAllFirsts.back() + scratchAllCounts.back() == first) {
-                    scratchAllCounts.back() += count;
-                } else {
-                    scratchAllFirsts.push_back(first);
-                    scratchAllCounts.push_back(count);
+        {
+            DX_TRACE_SCOPE("DX_BSPOpaquePrepare");
+            for (int32_t index : touchedBatches) {
+                const Batch& batch = levelData.batches[static_cast<size_t>(index)];
+                if (isTranslucentFlags(batch.polyFlags) || !(view.zoneMask & (1ull << (batch.zone & 63)))) {
+                    continue;
                 }
-            }
-            const int32_t rangeCount = static_cast<int32_t>(scratchAllFirsts.size()) - rangeStart;
-            if (rangeCount <= 0) {
-                continue;
-            }
-            int32_t batchVerts = 0;
-            if (!flatMode && rangeCount > 1) {
-                for (int32_t r = 0; r < rangeCount; r++) {
-                    const int32_t cnt = scratchAllCounts[static_cast<size_t>(rangeStart + r)];
-                    if (cnt > 0) {
-                        batchVerts += cnt;
+                if (mirrorsActive && (batch.polyFlags & PF_Mirrored)) {
+                    continue;
+                }
+                std::vector<std::array<int32_t, 3>>& ranges = levelData.batchRanges[static_cast<size_t>(index)];
+                sortRanges(ranges);
+                const int32_t rangeStart = static_cast<int32_t>(scratchAllFirsts.size());
+                for (const auto& [first, count, node] : ranges) {
+                    if (static_cast<int32_t>(scratchAllFirsts.size()) > rangeStart && scratchAllFirsts.back() + scratchAllCounts.back() == first) {
+                        scratchAllCounts.back() += count;
+                    } else {
+                        scratchAllFirsts.push_back(first);
+                        scratchAllCounts.push_back(count);
                     }
                 }
-                totalPrebakedIndices += static_cast<size_t>(batchVerts);
+                const int32_t rangeCount = static_cast<int32_t>(scratchAllFirsts.size()) - rangeStart;
+                if (rangeCount <= 0) {
+                    continue;
+                }
+                int32_t batchVerts = 0;
+                if (!flatMode && rangeCount > 1) {
+                    for (int32_t r = 0; r < rangeCount; r++) {
+                        const int32_t cnt = scratchAllCounts[static_cast<size_t>(rangeStart + r)];
+                        if (cnt > 0) {
+                            batchVerts += cnt;
+                        }
+                    }
+                    totalPrebakedIndices += static_cast<size_t>(batchVerts);
+                }
+                scratchPreparedBatches.push_back({ index, rangeStart, rangeCount, 0, batchVerts });
             }
-            scratchPreparedBatches.push_back({ index, rangeStart, rangeCount, 0, batchVerts });
         }
         bool prebakedReady = false;
         if (!flatMode && totalPrebakedIndices > 0) {
+            DX_TRACE_SCOPE("DX_BSPIndexUpload");
             size_t baseByteOffset = 0;
             uint32_t* mapped = device->beginStaticIndexUpload(levelData.vao, totalPrebakedIndices, baseByteOffset);
             if (mapped) {
@@ -1871,18 +2038,21 @@ namespace dx {
                 prebakedReady = true;
             }
         }
-        for (const PreparedBatch& p : scratchPreparedBatches) {
-            const Batch& batch = levelData.batches[static_cast<size_t>(p.batchIndex)];
-            drawBatch(
-                batch,
-                view,
-                scratchAllFirsts.data() + p.rangeStart,
-                scratchAllCounts.data() + p.rangeStart,
-                p.rangeCount,
-                -1,
-                uploadedLights,
-                prebakedReady ? p.indexByteOffset : 0,
-                prebakedReady ? p.indexCount : 0);
+        {
+            DX_TRACE_SCOPE("DX_BSPOpaqueSubmit");
+            for (const PreparedBatch& p : scratchPreparedBatches) {
+                const Batch& batch = levelData.batches[static_cast<size_t>(p.batchIndex)];
+                drawBatch(
+                    batch,
+                    view,
+                    scratchAllFirsts.data() + p.rangeStart,
+                    scratchAllCounts.data() + p.rangeStart,
+                    p.rangeCount,
+                    -1,
+                    uploadedLights,
+                    prebakedReady ? p.indexByteOffset : 0,
+                    prebakedReady ? p.indexCount : 0);
+            }
         }
 #else
         for (int32_t index : touchedBatches) {
@@ -1931,7 +2101,7 @@ namespace dx {
     void SceneRenderer::drawBatch(const Batch& batch, const View& view, const int32_t* firsts, const int32_t* counts, int32_t ranges, int32_t onlyNode, uint32_t& uploadedLights, size_t prebakedByteOffset, int32_t prebakedCount)
     {
         bool backdropMask = (batch.polyFlags & PF_FakeBackdrop) && levelData.hasBackdrop;
-        UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
+        UTexture* matrix = cachedMatrixTexture;
         UTexture* texture = device->animated(matrix ? matrix : batch.texture);
         bool flat = renderMode == RenderMode::ZonePortal || renderMode == RenderMode::BspCuts;
         uint32_t geometry = flat ? flatVao() : levelData.vao;
@@ -1939,7 +2109,7 @@ namespace dx {
         uint32_t textureId = info && !flat && renderMode != RenderMode::LightingOnly ? info->id : device->whiteTexture();
         int32_t extra = 0;
         bool batchUnlit = flat || (batch.polyFlags & (PF_Unlit | PF_Modulated)) != 0;
-        uint32_t lightMask = batchUnlit ? 0u : litMask(batch.boundsMin, batch.boundsMax, (batch.polyFlags & PF_SpecialLit) != 0);
+        uint32_t lightMask = (batchUnlit || dynamicLights.empty()) ? 0u : litMask(batch.boundsMin, batch.boundsMax, (batch.polyFlags & PF_SpecialLit) != 0);
         if (lightMask) {
             extra |= SHADER_Dynamic;
             if (lightMask != uploadedLights) {
@@ -2003,10 +2173,12 @@ namespace dx {
             return;
         }
         emitDraw();
-        device->setScale(1, 1);
-        if (onlyNode >= 0 && renderMode == RenderMode::Textured) {
-            drawFog(batch, view, onlyNode);
-            drawDetail(batch, view, onlyNode);
+        if (onlyNode >= 0) {
+            device->setScale(1, 1);
+            if (renderMode == RenderMode::Textured) {
+                drawFog(batch, view, onlyNode);
+                drawDetail(batch, view, onlyNode);
+            }
         }
     }
 
@@ -2025,11 +2197,14 @@ namespace dx {
         drawMoverMirrorDepth(view);
         float t0 = nowMs();
         bool asyncCandidates = false;
-        if (view.recursion == 0 && levelData.vao) {
+        if ((view.recursion == 0 || (parallelMirrorActors && view.mirrored)) && levelData.vao) {
             drawLevelGeometry(view, false, [&]() {
                 asyncCandidates = true;
-                worker.run([this, &actors, &view, viewActor]() {
+                worker.run([this, &actors, &view, viewActor, occlude]() {
                     gatherActorCandidates(actors, view, viewActor);
+                    if (view.recursion == 0) {
+                        prepareAsyncActors(view, viewActor, occlude);
+                    }
                 });
             });
         } else {
@@ -2037,6 +2212,7 @@ namespace dx {
         }
         float t1 = nowMs();
         if (asyncCandidates) {
+            DX_TRACE_SCOPE("DX_ActorWait");
             worker.wait();
         }
         float t1w = nowMs();
@@ -2044,7 +2220,10 @@ namespace dx {
         float t2 = nowMs();
         drawLevelGeometry(view, true);
         float t3 = nowMs();
-        flushTranslucent(view);
+        {
+            DX_TRACE_SCOPE("DX_RenderTranslucent");
+            flushTranslucent(view);
+        }
         float t4 = nowMs();
         if (view.recursion == 0) {
             frameStats.bspMs = (t1 - t0) + (t3 - t2);
@@ -2058,7 +2237,7 @@ namespace dx {
         }
     }
 
-    void SceneRenderer::drawSky(const View& frame, const std::vector<UObject*>& actors, UObject* viewActor)
+    void SceneRenderer::drawSky(const View& frame, const std::vector<UObject*>& actors, UObject* viewActor, const SkyActorSelection* selection)
     {
         UObject* skyZone = frameSkyZone(zoneActor(pointZone(frame.location)));
         if (!skyZone) {
@@ -2078,20 +2257,37 @@ namespace dx {
         sky.zoneMask = skyIndex != 0 ? (1ull << (skyIndex & 63)) : ~0ull;
         sky.mirrored = frame.mirrored;
         sky.recursion = frame.recursion + 1;
+
+        std::vector<UObject*> skyActors;
+        auto selectSkyActors = [this, &actors, &skyActors, skyIndex]() {
+            DX_TRACE_SCOPE("DX_SkyActorSelect");
+            for (UObject* actor : actors) {
+                if (actor && !actor->destroyed && actorZone(actor) == skyIndex) {
+                    skyActors.push_back(actor);
+                }
+            }
+        };
+        const bool preselected = selection && skyIndex != 0 && selection->zoneIndex == skyIndex;
+        const bool asyncSelection = parallelSkyActors && skyIndex != 0 && !preselected;
+        if (asyncSelection) {
+            // These BSP passes do not move actors or change their regions.
+            worker.run(selectSkyActors);
+        }
         occludeView(sky, &frame.visibility->backdropSpans);
         device->useShader();
         View plain;
         applyClip(plain);
         drawLevelGeometry(sky, false);
         if (skyIndex != 0) {
-            std::vector<UObject*> skyActors;
-            for (UObject* actor : actors) {
-                if (actor && !actor->destroyed && actorZone(actor) == skyIndex) {
-                    skyActors.push_back(actor);
-                }
+            if (asyncSelection) {
+                DX_TRACE_SCOPE("DX_SkyActorWait");
+                worker.wait();
+            } else if (!preselected) {
+                selectSkyActors();
             }
-            if (!skyActors.empty()) {
-                drawActors(skyActors, sky, viewActor, false);
+            const auto& selectedActors = preselected ? selection->actors : skyActors;
+            if (!selectedActors.empty()) {
+                drawActors(selectedActors, sky, viewActor, false);
             }
         } else {
             drawActors(actors, sky, viewActor, false);
@@ -2102,13 +2298,17 @@ namespace dx {
 
     void SceneRenderer::markMirror(const View& view, const MirrorSurface& mirror)
     {
+        DX_TRACE_SCOPE("DX_MirrorMask");
         device->useShader();
         device->setViewProj(view.viewProj);
         applyClip(view);
         device->setBlend(BlendMode::Opaque);
         device->setFlags(0);
         device->setDepthWrite(true);
-        device->clear(false, true, 0.0f);
+        {
+            DX_TRACE_SCOPE("DX_MirrorDepthClear");
+            device->clear(false, true, 0.0f);
+        }
         device->setDepthTest(true);
         device->setDepthFunc(DepthFunc::Always);
         device->setDepthRange(1.0f, 1.0f);
@@ -2144,6 +2344,7 @@ namespace dx {
             if (side < -1.0f && !(mirror.polyFlags & PF_TwoSided)) {
                 continue;
             }
+            DX_TRACE_SCOPE("DX_MirrorView");
             Vector normal = side >= 0 ? mirror.normal : -mirror.normal;
             float distance = side >= 0 ? mirror.distance : -mirror.distance;
             auto reflect = [&](const Vector& direction) {
@@ -2199,14 +2400,31 @@ namespace dx {
             child.cullPlanes = pyramid(mirror.hull);
             child.cullPlanes.push_back(child.clipPlanes[0]);
             child.portal = mirror.hull;
-            occludeView(child, open);
+            const float occlusionStart = batchProfiling ? profNowMs() : 0.0f;
+            {
+                DX_TRACE_SCOPE("DX_MirrorVisibility");
+                occludeView(child, open);
+            }
+            const float sceneStart = batchProfiling ? profNowMs() : 0.0f;
+            if (batchProfiling) {
+                frameStats.mirrorOcclusionMs += sceneStart - occlusionStart;
+                frameStats.mirrorViews++;
+            }
             drawMirrors(child, actors);
+            const float contentStart = batchProfiling ? profNowMs() : 0.0f;
             if (levelData.hasBackdrop && child.visibility && !child.visibility->backdropSpans.empty()) {
+                DX_TRACE_SCOPE("DX_MirrorSky");
                 markMirror(view, mirror);
                 drawSky(child, actors, nullptr);
             }
             markMirror(view, mirror);
-            drawFrameContent(child, actors, nullptr, false);
+            {
+                DX_TRACE_SCOPE("DX_MirrorScene");
+                drawFrameContent(child, actors, nullptr, false);
+            }
+            if (batchProfiling) {
+                frameStats.mirrorSceneMs += profNowMs() - contentStart;
+            }
             drewAny = true;
         }
         return drewAny;
@@ -2215,7 +2433,58 @@ namespace dx {
     void SceneRenderer::collectMoverMirrors(const std::vector<UObject*>& actors)
     {
         moverMirrors.clear();
-        for (UObject* actor : actors) {
+        const std::vector<UObject*>* candidates = &actors;
+        const World* world = World::current;
+        if (useMoverMirrorIndex && world && world->level == levelData.level && &actors == &world->actors) {
+            if (moverMirrorActorSource != &actors || moverMirrorActorVersion != world->moverActorsVersion) {
+                moverMirrorCandidates.clear();
+                for (UObject* actor : actors) {
+                    // Unloaded actors still take the original loading path.
+                    if (!actor || actor->destroyed) {
+                        continue;
+                    }
+                    if (!actor->hasClassBit(CLS_Mover)) {
+                        continue;
+                    }
+                    if (!actor->loaded || !actor->data) {
+                        objects::ensureLoaded(actor);
+                        if (!actor->data) {
+                            continue;
+                        }
+                    }
+                    UModel* brush = cast<UModel>(actor::Brush(actor));
+                    if (!brush) {
+                        continue;
+                    }
+                    objects::ensureLoaded(brush);
+                    if (!brush->polys) {
+                        continue;
+                    }
+                    objects::ensureLoaded(brush->polys);
+                    bool anyMirror = false;
+                    for (const Poly& poly : brush->polys->polys) {
+                        if (poly.vertices.size() >= 3) {
+                            const uint32_t flags = poly.polyFlags | textureFlags(asTexture(poly.texture));
+                            if ((flags & PF_Mirrored) && !(flags & (PF_Invisible | PF_Portal))) {
+                                anyMirror = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!anyMirror) {
+                        continue;
+                    }
+                    moverMirrorCandidates.push_back(actor);
+                }
+                moverMirrorActorSource = &actors;
+                moverMirrorActorVersion = world->moverActorsVersion;
+            }
+            candidates = &moverMirrorCandidates;
+        }
+        if (candidates->empty()) {
+            return;
+        }
+        for (UObject* actor : *candidates) {
             if (!actor || actor->destroyed) {
                 continue;
             }
@@ -2299,8 +2568,11 @@ namespace dx {
         volumetrics.clear();
         volumetricPalettes.clear();
         volumetricColors.clear();
-        fogStamp++;
         volumetricSignature = 1469598103934665603ull;
+        if (volumetricLightCandidates.empty() && !levelData.anyVolumetric) {
+            return;
+        }
+        fogStamp++;
         auto mix = [&](float value) {
             uint32_t bits = std::bit_cast<uint32_t>(value);
             volumetricSignature = (volumetricSignature ^ bits) * 1099511628211ull;
@@ -2328,13 +2600,7 @@ namespace dx {
         };
         std::vector<UObject*> dynamicVolumetrics;
         std::vector<int32_t> dynamicLeaves;
-        for (UObject* light : lights) {
-            if (((actor::bStatic(light) || actor::bNoDelete(light)) && !actor::bDynamicLight(light)) || actor::LightRadius(light) == 0) {
-                continue;
-            }
-            if (!actor::VolumeRadius(light) || !actor::VolumeBrightness(light)) {
-                continue;
-            }
+        for (UObject* light : volumetricLightCandidates) {
             UObject* zone = zoneForActor(light);
             if (!zone || !zone->data || !zone->hasClassBit(CLS_ZoneInfo) || !zoneinfo::bFogZone(zone)) {
                 continue;
@@ -2548,16 +2814,27 @@ namespace dx {
         }
         scratchFirsts.clear();
         scratchCounts.clear();
+        const float maxForwardDist = view.location.dot(forward) + options.detailDistance;
+        const uint32_t* nodeStamps = levelData.nodeStamp.data();
+        const uint32_t* transNodeStamps = levelData.transNodeStamp.data();
+        const uint8_t* foggedFlags = levelData.fogged.data();
+        const uint64_t* fogFrames = levelData.fogFrame.data();
+        const size_t fogSize = levelData.fogFrame.size();
+        const bool checkFog = batch.fogZone && view.fog && fogSize > 0;
+        const Vector* pts = levelData.detailPoints.data();
         for (const auto& [first, count, surfIndex, node] : batch.detailPolys) {
-            if ((onlyNode >= 0 && node != onlyNode) || (onlyNode == -2 && levelData.transNodeStamp[static_cast<size_t>(node)] != transStamp) || levelData.nodeStamp[static_cast<size_t>(node)] != visibleStamp) {
+            if (nodeStamps[static_cast<size_t>(node)] != visibleStamp) {
                 continue;
             }
-            if (batch.fogZone && view.fog && static_cast<size_t>(surfIndex) < levelData.fogFrame.size() && levelData.fogFrame[static_cast<size_t>(surfIndex)] == fogStamp && levelData.fogged[static_cast<size_t>(surfIndex)]) {
+            if ((onlyNode >= 0 && node != onlyNode) || (onlyNode == -2 && transNodeStamps[static_cast<size_t>(node)] != transStamp)) {
+                continue;
+            }
+            if (checkFog && static_cast<size_t>(surfIndex) < fogSize && fogFrames[static_cast<size_t>(surfIndex)] == fogStamp && foggedFlags[static_cast<size_t>(surfIndex)]) {
                 continue;
             }
             bool near = false;
             for (int32_t i = first; i < first + count; i++) {
-                if ((levelData.detailPoints[static_cast<size_t>(i)] - view.location).dot(forward) < options.detailDistance) {
+                if (pts[static_cast<size_t>(i)].dot(forward) < maxForwardDist) {
                     near = true;
                     break;
                 }
@@ -2744,8 +3021,9 @@ namespace dx {
         }
     }
 
-    void SceneRenderer::collectLights(const std::vector<UObject*>& actors)
+    void SceneRenderer::collectLights(const std::vector<UObject*>& actors, SkyActorSelection* sky)
     {
+        DX_TRACE_SCOPE("DX_CollectLights");
         for (UObject* prev : lights) {
             if (prev) {
                 prev->renderLightSlot = -1;
@@ -2753,17 +3031,141 @@ namespace dx {
         }
         lights.clear();
         nonStaticLights.clear();
+        dynamicLightCandidates.clear();
+        coronaLightCandidates.clear();
+        volumetricLightCandidates.clear();
         lightPrepared.clear();
         lightColors.clear();
-        for (UObject* actor : actors) {
+        auto collectDynamicLight = [&](UObject* actor) {
             if (isLightSource(actor)) {
                 actor->renderLightSlot = static_cast<int32_t>(lights.size());
                 lights.push_back(actor);
                 if (!actor::bStatic(actor)) {
                     nonStaticLights.push_back(actor);
                 }
+                const bool dynamicCapable = !((actor::bStatic(actor) || actor::bNoDelete(actor)) && !actor::bDynamicLight(actor));
+                if (dynamicCapable && actor::LightRadius(actor) != 0) {
+                    dynamicLightCandidates.push_back(actor);
+                    if (actor::VolumeRadius(actor) && actor::VolumeBrightness(actor)) {
+                        volumetricLightCandidates.push_back(actor);
+                    }
+                    if (actor::bCorona(actor) && actor::Skin(actor)) {
+                        coronaLightCandidates.push_back(actor);
+                    }
+                }
                 lightPrepared.push_back(prepareLight(actor, actor::Location(actor)));
                 lightColors.push_back(lightColor(actor, static_cast<float>(time)));
+            }
+        };
+        World* world = World::current;
+        const bool sameActorList = world && world->actors.data() == actors.data();
+        const size_t firstDyn = sameActorList ? std::min(world->firstDynamicActor, actors.size()) : 0;
+        if (firstDyn > 0) {
+            const float curLevelBrightness = (levelData.levelInfo && levelData.levelInfo->data) ? levelinfo::Brightness(levelData.levelInfo) : 1.0f;
+            if (staticLightLevel != levelData.level || staticLightFirstDyn != firstDyn || staticLightLevelBrightness != curLevelBrightness) {
+                staticLightActors.clear();
+                staticDynamicLightCandidates.clear();
+                staticCoronaLightCandidates.clear();
+                staticVolumetricLightCandidates.clear();
+                placedDynamicActors.clear();
+                staticLightPrepared.clear();
+                staticLightColors.clear();
+                staticAnimatedLightIndices.clear();
+                for (size_t i = 0; i < firstDyn; i++) {
+                    UObject* actor = actors[i];
+                    if (!actor || actor->destroyed) {
+                        continue;
+                    }
+                    if (!actor::bStatic(actor)) {
+                        placedDynamicActors.push_back(actor);
+                        continue;
+                    }
+                    if (isLightSource(actor)) {
+                        const size_t idx = staticLightActors.size();
+                        staticLightActors.push_back(actor);
+                        staticLightPrepared.push_back(prepareLight(actor, actor::Location(actor)));
+                        staticLightColors.push_back(lightColor(actor, static_cast<float>(time)));
+                        if (actor::LightType(actor) != 1 || actor::LightEffect(actor) == 17) {
+                            staticAnimatedLightIndices.push_back(idx);
+                        }
+                        const bool dynamicCapable = !((actor::bStatic(actor) || actor::bNoDelete(actor)) && !actor::bDynamicLight(actor));
+                        if (dynamicCapable && actor::LightRadius(actor) != 0) {
+                            staticDynamicLightCandidates.push_back(actor);
+                            if (actor::VolumeRadius(actor) && actor::VolumeBrightness(actor)) {
+                                staticVolumetricLightCandidates.push_back(actor);
+                            }
+                            if (actor::bCorona(actor) && actor::Skin(actor)) {
+                                staticCoronaLightCandidates.push_back(actor);
+                            }
+                        }
+                    }
+                }
+                staticLightLevel = levelData.level;
+                staticLightFirstDyn = firstDyn;
+                staticLightLevelBrightness = curLevelBrightness;
+                staticSkyZoneIndex = 0;
+            }
+            if (sky && staticSkyZoneIndex != sky->zoneIndex) {
+                staticSkyActors.clear();
+                for (size_t i = 0; i < firstDyn; i++) {
+                    UObject* actor = actors[i];
+                    if (actor && !actor->destroyed && actor::bStatic(actor) && actorZone(actor) == sky->zoneIndex) {
+                        staticSkyActors.push_back(actor);
+                    }
+                }
+                staticSkyZoneIndex = sky->zoneIndex;
+            }
+            lights.assign(staticLightActors.begin(), staticLightActors.end());
+            dynamicLightCandidates.assign(staticDynamicLightCandidates.begin(), staticDynamicLightCandidates.end());
+            coronaLightCandidates.assign(staticCoronaLightCandidates.begin(), staticCoronaLightCandidates.end());
+            volumetricLightCandidates.assign(staticVolumetricLightCandidates.begin(), staticVolumetricLightCandidates.end());
+            lightPrepared.assign(staticLightPrepared.begin(), staticLightPrepared.end());
+            lightColors.assign(staticLightColors.begin(), staticLightColors.end());
+            for (size_t idx : staticAnimatedLightIndices) {
+                lightColors[idx] = lightColor(lights[idx], static_cast<float>(time));
+            }
+            for (size_t i = 0; i < lights.size(); i++) {
+                lights[i]->renderLightSlot = static_cast<int32_t>(i);
+            }
+            if (sky) {
+                DX_TRACE_SCOPE("DX_LightSkyScan");
+                sky->actors.insert(sky->actors.end(), staticSkyActors.begin(), staticSkyActors.end());
+                for (UObject* actor : placedDynamicActors) {
+                    if (actor && !actor->destroyed) {
+                        if (actorZone(actor) == sky->zoneIndex) {
+                            sky->actors.push_back(actor);
+                        }
+                        collectDynamicLight(actor);
+                    }
+                }
+                for (size_t i = firstDyn; i < actors.size(); i++) {
+                    UObject* actor = actors[i];
+                    if (actor && !actor->destroyed && actorZone(actor) == sky->zoneIndex) {
+                        sky->actors.push_back(actor);
+                    }
+                    collectDynamicLight(actor);
+                }
+            } else {
+                for (UObject* actor : placedDynamicActors) {
+                    if (actor && !actor->destroyed) {
+                        collectDynamicLight(actor);
+                    }
+                }
+                for (size_t i = firstDyn; i < actors.size(); i++) {
+                    collectDynamicLight(actors[i]);
+                }
+            }
+        } else if (sky) {
+            DX_TRACE_SCOPE("DX_LightSkyScan");
+            for (UObject* actor : actors) {
+                if (actor && !actor->destroyed && actorZone(actor) == sky->zoneIndex) {
+                    sky->actors.push_back(actor);
+                }
+                collectDynamicLight(actor);
+            }
+        } else {
+            for (UObject* actor : actors) {
+                collectDynamicLight(actor);
             }
         }
     }
@@ -2771,10 +3173,7 @@ namespace dx {
     void SceneRenderer::collectDynamicLights(const Vector& viewLocation)
     {
         std::vector<std::pair<float, UObject*>> candidates;
-        for (UObject* light : lights) {
-            if (((actor::bStatic(light) || actor::bNoDelete(light)) && !actor::bDynamicLight(light)) || actor::LightRadius(light) == 0) {
-                continue;
-            }
+        for (UObject* light : dynamicLightCandidates) {
             float radius = lightRadius(light);
             float distance = (actor::Location(light) - viewLocation).size() - radius;
             candidates.emplace_back(distance, light);
@@ -2904,12 +3303,9 @@ namespace dx {
                 addCorona(model->lights[i], view.location, delta, free, viewportActor);
             }
         }
-        for (UObject* light : lights) {
-            if ((actor::bStatic(light) || actor::bNoDelete(light)) && !actor::bDynamicLight(light)) {
-                continue;
-            }
+        for (UObject* light : coronaLightCandidates) {
             float maxRadius = std::max(lightRadius(light), 25.0f * (static_cast<float>(actor::VolumeRadius(light)) + 1.0f));
-            if (actor::LightRadius(light) == 0 || sphereOutsideView(view, actor::Location(light), maxRadius) || !sphereReachesLeaf(actor::Location(light), lightRadius(light), leaf)) {
+            if (sphereOutsideView(view, actor::Location(light), maxRadius) || !sphereReachesLeaf(actor::Location(light), lightRadius(light), leaf)) {
                 continue;
             }
             addCorona(light, view.location, delta, free, viewportActor);
@@ -3097,6 +3493,7 @@ namespace dx {
                                 levelData.transNodeStamp[static_cast<size_t>(surfaces[k].node)] = transStamp;
                             }
                             if (needFog) {
+                                device->setScale(1, 1);
                                 drawFog(*batch, view, -2);
                             }
                             if (needDetail) {
@@ -3302,9 +3699,9 @@ namespace dx {
         device->setBlend(BlendMode::Opaque);
     }
 
-    int SceneRenderer::flushMeshBatches()
+    int SceneRenderer::flushMeshBatches(BatchFlushStats* stats)
     {
-        return flushBatches(meshBatches);
+        return flushBatches(meshBatches, stats);
     }
 
     void SceneRenderer::drawGroup(uint32_t flags, uint32_t texture, const GroupExtra& extra, const std::vector<GLVertex>& vertices)
@@ -3338,11 +3735,15 @@ namespace dx {
         device->drawRange(0, static_cast<int32_t>(vertices.size()));
     }
 
-    int SceneRenderer::flushBatches(BatchQueue& queue)
+    int SceneRenderer::flushBatches(BatchQueue& queue, BatchFlushStats* stats)
     {
         if (queue.items.empty()) {
+            if (stats) {
+                *stats = {};
+            }
             return 0;
         }
+        const float prepareStart = stats ? profNowMs() : 0.0f;
         struct BatchDraw {
             uint32_t flags;
             uint32_t texture;
@@ -3417,8 +3818,12 @@ namespace dx {
         }
         if (totalVerts == 0) {
             queue.clear();
+            if (stats) {
+                *stats = { profNowMs() - prepareStart, 0.0f, 0.0f };
+            }
             return 0;
         }
+        const float uploadStart = stats ? profNowMs() : 0.0f;
         GLVertex* mapped = device->beginUpload(totalVerts);
         if (mapped) {
             GLVertex* dst = mapped;
@@ -3449,6 +3854,7 @@ namespace dx {
             device->upload(combined);
         }
         queue.clear();
+        const float submitStart = stats ? profNowMs() : 0.0f;
         bool hasState = false;
         uint32_t lastFlags = 0;
         int32_t lastShaderFlags = 0;
@@ -3504,6 +3910,11 @@ namespace dx {
             device->drawRange(d.first, d.count);
         }
         device->setBlend(BlendMode::Opaque);
+        if (stats) {
+            stats->prepareMs = uploadStart - prepareStart;
+            stats->uploadMs = submitStart - uploadStart;
+            stats->submitMs = profNowMs() - submitStart;
+        }
         return static_cast<int>(draws.size());
     }
 
@@ -3668,7 +4079,7 @@ namespace dx {
         const uint64_t cacheAge = sceneFrame - cache.lastFullFrame;
         const uint64_t staggerMask = cache.steadyLights ? 63u : 15u;
         const bool staggerValid = cacheAge == 0 || (cacheAge <= staggerMask && ((sceneFrame + actor->handle) & staggerMask) != 0);
-        if (sameGeometry && cache.cacheable && !cache.hasAnimatedSkin &&
+        if (sameGeometry && !cache.groupsDirty && cache.cacheable && !cache.hasAnimatedSkin &&
             staggerValid &&
             (cache.eye - view.location).sizeSquared() <= eyeLimit &&
             actor::AmbientGlow(actor) == cache.rawGlow &&
@@ -3677,7 +4088,7 @@ namespace dx {
             actor::Style(actor) == cache.rawStyle &&
             actor::Skin(actor) == cache.rawSkin &&
             actor::Texture(actor) == cache.rawTexture &&
-            !matrixTexture(World::current ? World::current->player() : nullptr)) {
+            !cachedMatrixTexture) {
             bool dynNear = false;
             for (const DynamicLight& dl : dynamicLights) {
                 float reach = dl.radius + cache.sphereRadius + 64.0f;
@@ -3825,7 +4236,13 @@ namespace dx {
         const std::vector<Vector>& meshWorld = cache.world;
         const std::vector<Vector>& meshNormals = cache.worldNormals;
 
-        selectActorLights(lightActor);
+        if (cache.workerLightsFrame == sceneFrame) {
+            actorLights = cache.workerLights.actors;
+            actorLightPrepared = cache.workerLights.prepared;
+            actorLightColors = cache.workerLights.colors;
+        } else {
+            selectActorLights(lightActor);
+        }
         UObject* zone = zoneForActor(lightActor);
         Vector ambient = zoneAmbient(zone);
         uint8_t glow = actor::AmbientGlow(actor);
@@ -3838,7 +4255,7 @@ namespace dx {
 
         std::vector<UTexture*>& skins = scratchSkins;
         skins.assign(std::max<size_t>(mesh->textures.size(), 8), nullptr);
-        UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
+        UTexture* matrix = cachedMatrixTexture;
         for (size_t i = 0; i < skins.size(); i++) {
             skins[i] = matrix && i < mesh->textures.size() ? matrix : meshSkin(actor, mesh, i);
         }
@@ -3862,7 +4279,7 @@ namespace dx {
             }
         }
 
-        bool cacheHit = sameGeometry && cache.cacheable && (cache.eye - view.location).sizeSquared() <= eyeLimit && cache.slotInfo == slotInfo && cache.slotFlags == slotFlags && cache.actorFlags == actorFlags && cache.unlitActor == unlitActor && cache.scaleGlow == scaleGlow && cache.glowScale == clampedGlow && sameVector(cache.ambient, ambient) && sameLights(cache.lights);
+        bool cacheHit = sameGeometry && !cache.groupsDirty && cache.cacheable && (cache.eye - view.location).sizeSquared() <= eyeLimit && cache.slotInfo == slotInfo && cache.slotFlags == slotFlags && cache.actorFlags == actorFlags && cache.unlitActor == unlitActor && cache.scaleGlow == scaleGlow && cache.glowScale == clampedGlow && sameVector(cache.ambient, ambient) && sameLights(cache.lights);
         if (cacheHit) {
             if (view.recursion == 0) {
                 frameStats.meshFull++;
@@ -3913,7 +4330,7 @@ namespace dx {
             if (fogged) {
                 frameStats.meshFog++;
             }
-            if (!sameGeometry) {
+            if (!sameGeometry || cache.groupsDirty) {
                 frameStats.meshRebGeom++;
             } else if (!cache.cacheable) {
                 frameStats.meshRebUncache++;
@@ -3952,6 +4369,11 @@ namespace dx {
                 fogAt[i] = meshFog(meshWorld[i], view, fogCount);
             }
         }
+        const bool usePrelit = cache.prelitFrame == sceneFrame
+            && sameVector(cache.prelitAmbient, ambient)
+            && cache.prelitScaleGlow == scaleGlow
+            && cache.prelit.size() == meshWorld.size()
+            && cache.prelitDone.size() == meshWorld.size();
         for (const MeshTriangle& triangle : *triangleSource) {
             uint32_t flags = triangle.polyFlags | actorFlags;
             if (flags & PF_Invisible) {
@@ -3996,7 +4418,11 @@ namespace dx {
                     break;
                 }
                 if (!unlit && !(flags & PF_Modulated) && !litDone[index]) {
-                    lit[index] = actorLight(lightActor, meshWorld[index], meshNormals[index], ambient, scaleGlow, false, &view.location);
+                    if (usePrelit && cache.prelitDone[index]) {
+                        lit[index] = cache.prelit[index];
+                    } else {
+                        lit[index] = actorLight(lightActor, meshWorld[index], meshNormals[index], ambient, scaleGlow, false, &view.location);
+                    }
                     litDone[index] = 1;
                 }
                 GLVertex vertex;
@@ -4028,6 +4454,7 @@ namespace dx {
         cache.rawStyle = actor::Style(actor);
         cache.rawSkin = actor::Skin(actor);
         cache.rawTexture = actor::Texture(actor);
+        cache.groupsDirty = false;
         appendGroups(cache.groups, meshBatches, true);
     }
 
@@ -4041,7 +4468,7 @@ namespace dx {
         if (!texture || actor::Style(actor) == STY_None) {
             return;
         }
-        UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
+        UTexture* matrix = cachedMatrixTexture;
         UTexture* drawn = matrix ? device->animated(matrix) : texture;
         uint32_t flags = styleFlags(actor) | (textureFlags(drawn) & (PF_Masked | PF_Translucent | PF_Modulated));
         const GLTextureInfo* info = device->texture(drawn);
@@ -4125,7 +4552,7 @@ namespace dx {
         transform.scale = scaleOf(brush::MainScale(actor));
         transform.prePivot = actor::PrePivot(actor);
         Rotator actorRotation = actor::Rotation(actor);
-        UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
+        UTexture* matrix = cachedMatrixTexture;
         bool moved = cache.textureOverride != matrix || !cache.valid || cache.brush != brush || !sameVector(cache.location, transform.location) || cache.rotation.pitch != actorRotation.pitch || cache.rotation.yaw != actorRotation.yaw || cache.rotation.roll != actorRotation.roll || !sameVector(cache.scale, transform.scale) || !sameVector(cache.prePivot, transform.prePivot);
         bool dynamicMover = actor->hasClassBit(CLS_Mover) && mover::bDynamicLightMover(actor);
         const std::vector<Poly>& polys = brush->polys->polys;
@@ -4311,7 +4738,7 @@ namespace dx {
         UObject* zone = zoneForActor(actor);
         Vector ambient = zoneAmbient(zone);
 
-        UTexture* matrix = matrixTexture(World::current ? World::current->player() : nullptr);
+        UTexture* matrix = cachedMatrixTexture;
         std::vector<const GLTextureInfo*>& polyInfo = scratchSlotInfo;
         std::vector<uint32_t>& polyFlags = scratchSlotFlags;
         polyInfo.assign(brush->polys->polys.size(), nullptr);
@@ -4430,7 +4857,7 @@ namespace dx {
         if (!texture && levelData.levelInfo) {
             texture = asTexture(levelinfo::DefaultTexture(levelData.levelInfo));
         }
-        if (UTexture* matrix = matrixTexture(world->player())) {
+        if (UTexture* matrix = cachedMatrixTexture) {
             texture = matrix;
         }
         texture = device->animated(texture);
@@ -4445,7 +4872,7 @@ namespace dx {
         vertices.clear();
         std::vector<Vector>& polygon = scratchDecalPolygon;
         polygon.clear();
-        for (const DecalPiece& piece : found->second) {
+        for (DecalPiece& piece : found->second) {
             if (piece.surf < 0 || static_cast<size_t>(piece.surf) >= model->surfs.size()) {
                 continue;
             }
@@ -4454,19 +4881,36 @@ namespace dx {
             Vector uAxis = (piece.vertices[1] - piece.vertices[0]).normal();
             Vector vAxis = (piece.vertices[3] - piece.vertices[0]).normal();
             const std::vector<int32_t>& nodes = piece.nodes.empty() ? levelData.surfNodes[static_cast<size_t>(piece.surf)] : piece.nodes;
-            for (int32_t node : nodes) {
+            if (decalClipCache && piece.clippedNodes.size() != nodes.size()) {
+                piece.clippedNodes.assign(nodes.size(), std::nullopt);
+            }
+            for (size_t nodeIndex = 0; nodeIndex < nodes.size(); nodeIndex++) {
+                const int32_t node = nodes[nodeIndex];
+                if (renderMode != RenderMode::Wireframe && static_cast<size_t>(node) < levelData.nodeStamp.size() && levelData.nodeStamp[static_cast<size_t>(node)] != visibleStamp) {
+                    continue;
+                }
                 const BspNode& bspNode = model->nodes[static_cast<size_t>(node)];
                 if (bspNode.numVertices < 3 || !(view.zoneMask & (1ull << (bspNode.zone[1] & 63)))) {
                     continue;
                 }
-                polygon.assign(piece.vertices.begin(), piece.vertices.end());
-                clipDecalToNode(model, node, polygon);
-                if (polygon.size() < 3) {
+                auto* cached = decalClipCache ? &piece.clippedNodes[nodeIndex] : nullptr;
+                if (!cached || !cached->has_value()) {
+                    polygon.assign(piece.vertices.begin(), piece.vertices.end());
+                    clipDecalToNode(model, node, polygon);
+                    if (cached) {
+                        cached->emplace();
+                        if (polygon.size() >= 3) {
+                            cached->value().assign(polygon.begin(), polygon.end());
+                        }
+                    }
+                }
+                const auto& clipped = cached ? cached->value() : polygon;
+                if (clipped.size() < 3) {
                     continue;
                 }
-                for (size_t i = 1; i + 1 < polygon.size(); i++) {
+                for (size_t i = 1; i + 1 < clipped.size(); i++) {
                     for (size_t corner : { size_t { 0 }, i, i + 1 }) {
-                        const Vector& point = polygon[corner];
+                        const Vector& point = clipped[corner];
                         GLVertex vertex;
                         vertex.x = point.x + lift.x;
                         vertex.y = point.y + lift.y;
@@ -4495,19 +4939,28 @@ namespace dx {
         decalBatches.items.push_back(q);
     }
 
-    void SceneRenderer::drawActor(UObject* actor, const View& view)
+    void SceneRenderer::drawActor(UObject* actor, const View& view, bool profileEmission)
     {
         if (actor->hasClassBit(CLS_Decal)) {
             drawDecal(actor, view);
             return;
         }
         switch (actor::DrawType(actor)) {
-        case DT_Mesh:
+        case DT_Mesh: {
+            const float start = profileEmission ? profNowMs() : 0.0f;
             drawMesh(actor, view);
+            if (profileEmission) {
+                frameStats.actMeshEmitMs += profNowMs() - start;
+            }
             break;
+        }
         case DT_Brush:
             if (actor->hasClassBit(CLS_Mover)) {
+                const float start = profileEmission ? profNowMs() : 0.0f;
                 drawBrush(actor, view);
+                if (profileEmission) {
+                    frameStats.actBrushEmitMs += profNowMs() - start;
+                }
             }
             break;
         default:
@@ -4635,6 +5088,7 @@ namespace dx {
 
     void SceneRenderer::gatherActorCandidates(const std::vector<UObject*>& actors, const View& view, UObject* viewActor)
     {
+        DX_TRACE_SCOPE("DX_ActorGather");
         bool behindView = false;
         if (viewActor && viewActor->data && viewActor->hasClassBit(CLS_Pawn)) {
             behindView = pawn::bBehindView(viewActor) != 0;
@@ -4643,70 +5097,524 @@ namespace dx {
         std::vector<UObject*>& deferred = scratchIterated;
         candidates.clear();
         deferred.clear();
-        for (UObject* actor : actors) {
+        auto considerActor = [&](UObject* actor) {
             if (!actor || actor->destroyed) {
-                continue;
+                return;
             }
             if (!actor->data) {
                 deferred.push_back(actor);
-                continue;
+                return;
             }
             if (!actor->hasClassBit(CLS_Actor)) {
-                continue;
+                return;
             }
             if (actor::bHidden(actor) || actor::bDeleteMe(actor)) {
-                continue;
+                return;
             }
             uint8_t drawType = actor::DrawType(actor);
             if (drawType != DT_Mesh && !(drawType == DT_Brush && actor->hasClassBit(CLS_Mover)) && !drawnAsSprite(drawType) && !actor->hasClassBit(CLS_Decal)) {
                 if (iteratorHook && (actor::RenderIteratorClass(actor) || actor::RenderInterface(actor))) {
                     deferred.push_back(actor);
                 }
-                continue;
+                return;
             }
             if (actor == viewActor && !behindView) {
-                continue;
+                return;
             }
             UObject* owner = actor::Owner(actor);
             if (actor::bOnlyOwnerSee(actor) && (owner != viewActor || behindView)) {
-                continue;
+                return;
             }
             if (actor::bOwnerNoSee(actor) && owner == viewActor && viewActor && !behindView) {
-                continue;
+                return;
             }
             if (iteratorHook && (actor::RenderIteratorClass(actor) || actor::RenderInterface(actor))) {
                 deferred.push_back(actor);
-                continue;
+                return;
             }
             if (drawType == DT_Mesh) {
                 UObject* meshObj = actor::Mesh(actor);
                 if (meshObj && !meshObj->data && !cast<UMesh>(meshObj)) {
                     deferred.push_back(actor);
-                    continue;
+                    return;
                 }
             } else if (drawType == DT_Brush) {
                 UObject* brushObj = actor::Brush(actor);
                 if (brushObj && !cast<UModel>(brushObj)) {
                     deferred.push_back(actor);
-                    continue;
+                    return;
                 }
             }
             uint8_t zone = actorZone(actor);
             if (zone != 0 && !(view.zoneMask & (1ull << (zone & 63)))) {
-                continue;
+                return;
             }
             float radius = actorRadius(actor);
             Vector loc = actor::Location(actor);
+            if (!inFrustum(view, loc, radius)) {
+                return;
+            }
             int32_t leaf = actorLeaf(actor);
-            if (!inFrustum(view, loc, radius) || !sphereReachesVisible(view, loc, radius, leaf)) {
-                continue;
+            if (!sphereReachesVisible(view, loc, radius, leaf)) {
+                return;
             }
 #ifdef __ANDROID__
             if (actorOccludedBySpanTiles(actor, view, leaf)) {
-                continue;
+                return;
             }
 #endif
             candidates.push_back(actor);
+        };
+        World* world = World::current;
+        const bool sameActorList = world && world->actors.data() == actors.data();
+        const size_t firstDyn = sameActorList ? std::min(world->firstDynamicActor, actors.size()) : 0;
+        if (firstDyn > 0) {
+            if (staticGatherLevel != levelData.level || staticGatherFirstDyn != firstDyn) {
+                staticGatherActors.clear();
+                placedDynamicGatherActors.clear();
+                for (size_t i = 0; i < firstDyn; i++) {
+                    UObject* actor = actors[i];
+                    if (!actor || actor->destroyed) {
+                        continue;
+                    }
+                    if (!actor->data) {
+                        placedDynamicGatherActors.push_back(actor);
+                        continue;
+                    }
+                    if (!actor->hasClassBit(CLS_Actor)) {
+                        continue;
+                    }
+                    if (!actor::bStatic(actor)) {
+                        placedDynamicGatherActors.push_back(actor);
+                        continue;
+                    }
+                    if (actor::bHidden(actor) || actor::bDeleteMe(actor)) {
+                        continue;
+                    }
+                    uint8_t drawType = actor::DrawType(actor);
+                    const bool hasIter = iteratorHook && (actor::RenderIteratorClass(actor) || actor::RenderInterface(actor));
+                    if (drawType == DT_Mesh || (drawType == DT_Brush && actor->hasClassBit(CLS_Mover)) || drawnAsSprite(drawType) || actor->hasClassBit(CLS_Decal) || hasIter) {
+                        staticGatherActors.push_back({
+                            actor,
+                            actor::Location(actor),
+                            actorRadius(actor),
+                            actorLeaf(actor),
+                            actorZone(actor),
+                            drawType,
+                            static_cast<uint8_t>(hasIter ? 1 : 0),
+                        });
+                    }
+                }
+                staticGatherLevel = levelData.level;
+                staticGatherFirstDyn = firstDyn;
+            }
+            for (const StaticGatherEntry& e : staticGatherActors) {
+                if (e.zone != 0 && !(view.zoneMask & (1ull << (e.zone & 63)))) {
+                    continue;
+                }
+                if (!inFrustum(view, e.loc, e.radius) || !sphereReachesVisible(view, e.loc, e.radius, e.leaf)) {
+                    continue;
+                }
+                UObject* actor = e.actor;
+                if (!actor || actor->destroyed) {
+                    continue;
+                }
+                if (!actor->data) {
+                    deferred.push_back(actor);
+                    continue;
+                }
+                if (e.hasIterator) {
+                    deferred.push_back(actor);
+                    continue;
+                }
+                if (actor::bHidden(actor) || actor::bDeleteMe(actor)) {
+                    continue;
+                }
+                if (actor == viewActor && !behindView) {
+                    continue;
+                }
+                UObject* owner = actor::Owner(actor);
+                if (actor::bOnlyOwnerSee(actor) && (owner != viewActor || behindView)) {
+                    continue;
+                }
+                if (actor::bOwnerNoSee(actor) && owner == viewActor && viewActor && !behindView) {
+                    continue;
+                }
+                if (e.drawType == DT_Mesh) {
+                    UObject* meshObj = actor::Mesh(actor);
+                    if (meshObj && !meshObj->data && !cast<UMesh>(meshObj)) {
+                        deferred.push_back(actor);
+                        continue;
+                    }
+                } else if (e.drawType == DT_Brush) {
+                    UObject* brushObj = actor::Brush(actor);
+                    if (brushObj && !cast<UModel>(brushObj)) {
+                        deferred.push_back(actor);
+                        continue;
+                    }
+                }
+#ifdef __ANDROID__
+                if (actorOccludedBySpanTiles(actor, view, e.leaf)) {
+                    continue;
+                }
+#endif
+                candidates.push_back(actor);
+            }
+            for (size_t i = 0; i < placedDynamicGatherActors.size(); i++) {
+                if (i + 4 < placedDynamicGatherActors.size() && placedDynamicGatherActors[i + 4]) {
+                    __builtin_prefetch(placedDynamicGatherActors[i + 4], 0, 1);
+                }
+                if (i + 3 < placedDynamicGatherActors.size() && placedDynamicGatherActors[i + 3] && placedDynamicGatherActors[i + 3]->data) {
+                    const uint8_t* pdata = placedDynamicGatherActors[i + 3]->data;
+                    __builtin_prefetch(pdata, 0, 1);
+                    __builtin_prefetch(pdata + offsets_actor.Location, 0, 1);
+                    __builtin_prefetch(pdata + offsets_actor.bHidden, 0, 1);
+                }
+                considerActor(placedDynamicGatherActors[i]);
+            }
+            for (size_t i = firstDyn; i < actors.size(); i++) {
+                if (i + 4 < actors.size() && actors[i + 4]) {
+                    __builtin_prefetch(actors[i + 4], 0, 1);
+                }
+                if (i + 3 < actors.size() && actors[i + 3] && actors[i + 3]->data) {
+                    const uint8_t* pdata = actors[i + 3]->data;
+                    __builtin_prefetch(pdata, 0, 1);
+                    __builtin_prefetch(pdata + offsets_actor.Location, 0, 1);
+                    __builtin_prefetch(pdata + offsets_actor.bHidden, 0, 1);
+                }
+                considerActor(actors[i]);
+            }
+        } else {
+            for (UObject* actor : actors) {
+                considerActor(actor);
+            }
+        }
+    }
+
+    void SceneRenderer::prewarmMesh(UObject* actor, UObject* lightActor, UMesh* mesh, UObject* animSource, const MeshTransform& transform, const View& view, MeshDrawCache* preResolvedCache)
+    {
+        MeshAnimState animState;
+        animState.sequence = actor::AnimSequence(animSource);
+        animState.frame = actor::AnimFrame(animSource);
+        for (int slot = 0; slot < 4; slot++) {
+            animState.blendSequences[slot] = actor::BlendAnimSequence(animSource, slot);
+            animState.blendFrames[slot] = actor::BlendAnimFrame(animSource, slot);
+        }
+        MeshDrawCache& cache = preResolvedCache ? *preResolvedCache : meshDrawCaches[{ actor, mesh, lightActor, view.recursion > 0 }];
+        bool sameGeometry = cache.valid && sameVector(cache.transform.origin, transform.origin) && sameVector(cache.transform.x, transform.x) && sameVector(cache.transform.y, transform.y) && sameVector(cache.transform.z, transform.z) && cache.sequence == animState.sequence && cache.frame == animState.frame;
+        for (int slot = 0; slot < 4 && sameGeometry; slot++) {
+            sameGeometry = cache.blendSequences[slot] == animState.blendSequences[slot] && cache.blendFrames[slot] == animState.blendFrames[slot];
+        }
+        if (!sameGeometry && cache.valid && !cache.groups.empty() && view.recursion == 0) {
+            const float distSq = (transform.origin - view.location).sizeSquared();
+            if (distSq > 900.0f * 900.0f) {
+                const float moveSq = (cache.transform.origin - transform.origin).sizeSquared();
+                if (moveSq < 16.0f) {
+                    const uint64_t animMask = distSq > 1600.0f * 1600.0f ? 3u : 1u;
+                    if (((sceneFrame + actor->handle) & animMask) != 0) {
+                        sameGeometry = true;
+                    }
+                }
+            }
+        }
+        float eyeLimit = cache.hasEnvironment ? 4.0f : std::max(100.0f, (transform.origin - view.location).sizeSquared() * 0.004f);
+        const uint64_t cacheAge = sceneFrame - cache.lastFullFrame;
+        const uint64_t staggerMask = cache.steadyLights ? 63u : 15u;
+        const bool staggerValid = cacheAge == 0 || (cacheAge <= staggerMask && ((sceneFrame + actor->handle) & staggerMask) != 0);
+        if (sameGeometry && !cache.groupsDirty && cache.cacheable && !cache.hasAnimatedSkin &&
+            staggerValid &&
+            (cache.eye - view.location).sizeSquared() <= eyeLimit &&
+            actor::AmbientGlow(actor) == cache.rawGlow &&
+            actor::ScaleGlow(actor) == cache.scaleGlow &&
+            (actor::bUnlit(actor) != 0) == cache.unlitActor &&
+            actor::Style(actor) == cache.rawStyle &&
+            actor::Skin(actor) == cache.rawSkin &&
+            actor::Texture(actor) == cache.rawTexture &&
+            !cachedMatrixTexture) {
+            bool dynNear = false;
+            for (const DynamicLight& dl : dynamicLights) {
+                float reach = dl.radius + cache.sphereRadius + 64.0f;
+                if ((dl.location - cache.sphereCenter).sizeSquared() < reach * reach) {
+                    dynNear = true;
+                    break;
+                }
+            }
+            if (!dynNear) {
+                return;
+            }
+        }
+
+        ULodMesh* lodMesh = cast<ULodMesh>(mesh);
+        bool doLod = lodMesh && lodMesh->lodStrength != 0.0f && !lodMesh->collapsePointThus.empty();
+        bool doMorph = false;
+        float targetSubset = -1;
+        int32_t vertexSubset = 0;
+        int32_t nonMorph = 0;
+        if (doLod) {
+            int32_t modelVerts = static_cast<int32_t>(lodMesh->modelVerts);
+            doMorph = lodMesh->lodMorph > 0.0f;
+            float fovBias = static_cast<float>(std::tan(static_cast<double>(view.fov) * 0.008726646259971648));
+            float meshVertLod = static_cast<float>(lodMesh->modelVerts) * 0.003f + 0.25f;
+            float resFactor = static_cast<float>(static_cast<double>(frameWidth) * 0.00109375 + 0.3);
+            float z = (actor::Location(actor) - view.location).dot(view.axes.xAxis);
+            float dist = std::max(z - lodMesh->lodZDisplace, 1.0f);
+            float den = 0.25f * lodMesh->lodStrength * dist * meshVertLod * fovBias;
+            float num = lodMesh->meshScaleMax * actor::DrawScale(actor) * actor::LODBias(actor) * resFactor * 430.0f;
+            float target = num / den * static_cast<float>(modelVerts);
+            targetSubset = std::max(static_cast<float>(lodMesh->lodMinVerts), target);
+            vertexSubset = std::min(static_cast<int32_t>(std::nearbyint(targetSubset)), modelVerts);
+            if (doMorph) {
+                nonMorph = static_cast<int32_t>(std::nearbyint((1.0f - lodMesh->lodMorph) * targetSubset));
+                if (nonMorph >= vertexSubset) {
+                    doMorph = false;
+                }
+            }
+            if (!doMorph && vertexSubset >= modelVerts) {
+                targetSubset = -1;
+            }
+        }
+        if (cache.lodTarget != targetSubset) {
+            sameGeometry = false;
+        }
+        const std::vector<MeshTriangle>* triangleSource = &meshTriangles(mesh);
+        std::vector<MeshTriangle>& lodTriangles = scratchLodTriangles;
+        std::vector<float>& lodAlphas = scratchLodAlphas;
+        std::vector<Vector>& pose = scratchPose;
+        std::vector<Vector>& normals = scratchNormals;
+        std::vector<Vector>& world = scratchWorld;
+        std::vector<Vector>& worldNormals = scratchWorldNormals;
+        if (!sameGeometry) {
+            int32_t requested = lodMesh && doLod ? vertexSubset + static_cast<int32_t>(lodMesh->specialVerts) : mesh->frameVerts;
+            int32_t returned = mesh->animatedPose(animState, poseCaches[{ animSource, mesh }], pose, requested);
+            if (lodMesh && doLod) {
+                vertexSubset = std::max(returned - static_cast<int32_t>(lodMesh->specialVerts), 0);
+                if (doMorph && nonMorph >= vertexSubset) {
+                    doMorph = false;
+                }
+                if (vertexSubset >= static_cast<int32_t>(lodMesh->modelVerts)) {
+                    doLod = false;
+                    targetSubset = -1;
+                }
+            }
+            bool reusedLodTriangles = false;
+            if (doLod) {
+                lodAlphas.assign(lodMesh->modelVerts, 0.0f);
+                if (doMorph) {
+                    float inverse = 1.0f / (targetSubset * lodMesh->lodMorph);
+                    for (int32_t i = vertexSubset - 1; i > nonMorph; i--) {
+                        float alpha = std::min(1.0f, static_cast<float>(i - nonMorph) * inverse);
+                        int32_t target = static_cast<size_t>(i) < lodMesh->collapsePointThus.size() ? lodMesh->collapsePointThus[static_cast<size_t>(i)] : 0;
+                        size_t from = static_cast<size_t>(lodMesh->poseVertex(i));
+                        size_t to = static_cast<size_t>(lodMesh->poseVertex(target));
+                        if (target > 0 && from < pose.size() && to < pose.size()) {
+                            pose[from] += (pose[to] - pose[from]) * alpha;
+                        } else {
+                            alpha = 0.0f;
+                        }
+                        lodAlphas[static_cast<size_t>(i)] = alpha;
+                    }
+                }
+                if (cache.valid && cache.lodTriangles && cache.lodTarget == targetSubset && cache.lodVertexSubset == vertexSubset && cache.lodNonMorph == nonMorph && cache.lodMorph == doMorph) {
+                    triangleSource = &cache.triangles;
+                    reusedLodTriangles = true;
+                } else {
+                    lodMesh->lodTriangles(vertexSubset, doMorph, nonMorph, lodAlphas, lodTriangles);
+                    triangleSource = &lodTriangles;
+                }
+            }
+            normals.assign(pose.size(), Vector {});
+            for (const MeshTriangle& triangle : *triangleSource) {
+                if (static_cast<size_t>(triangle.vertex[0]) >= pose.size() || static_cast<size_t>(triangle.vertex[1]) >= pose.size() || static_cast<size_t>(triangle.vertex[2]) >= pose.size()) {
+                    continue;
+                }
+                const Vector& a = pose[static_cast<size_t>(triangle.vertex[0])];
+                const Vector& b = pose[static_cast<size_t>(triangle.vertex[1])];
+                const Vector& c = pose[static_cast<size_t>(triangle.vertex[2])];
+                Vector normal = (b - a).cross(c - a);
+                for (int i = 0; i < 3; i++) {
+                    normals[static_cast<size_t>(triangle.vertex[i])] += normal;
+                }
+            }
+            world.resize(pose.size());
+            worldNormals.resize(pose.size());
+            for (size_t i = 0; i < pose.size(); i++) {
+                world[i] = transform.origin + transform.x * pose[i].x + transform.y * pose[i].y + transform.z * pose[i].z;
+                worldNormals[i] = (transform.x * normals[i].x + transform.y * normals[i].y + transform.z * normals[i].z).normal();
+            }
+            boundingSphere(world, cache.sphereCenter, cache.sphereRadius);
+            cache.valid = true;
+            cache.transform = transform;
+            cache.sequence = animState.sequence;
+            cache.frame = animState.frame;
+            for (int slot = 0; slot < 4; slot++) {
+                cache.blendSequences[slot] = animState.blendSequences[slot];
+                cache.blendFrames[slot] = animState.blendFrames[slot];
+            }
+            cache.lodTarget = targetSubset;
+            cache.lodVertexSubset = vertexSubset;
+            cache.lodNonMorph = nonMorph;
+            cache.lodMorph = doMorph;
+            cache.world.swap(world);
+            cache.worldNormals.swap(worldNormals);
+            cache.lodTriangles = doLod;
+            if (doLod && !reusedLodTriangles) {
+                cache.triangles.swap(lodTriangles);
+            }
+            cache.groupsDirty = true;
+        }
+        triangleSource = cache.lodTriangles ? &cache.triangles : &meshTriangles(mesh);
+
+        selectActorLights(lightActor);
+        storeLights(cache.workerLights);
+        cache.workerLightsFrame = sceneFrame;
+
+        UObject* zone = zoneForActor(lightActor);
+        Vector ambient = zoneAmbient(zone);
+        uint8_t glow = actor::AmbientGlow(actor);
+        float glowAmount = glow == 255 ? static_cast<float>(0.25 + 0.2 * std::sin(8.0 * currentTime)) : static_cast<float>(glow) / 255.0f;
+        ambient += Vector { glowAmount, glowAmount, glowAmount };
+        float scaleGlow = actor::ScaleGlow(actor);
+        bool unlitActor = actor::bUnlit(actor) != 0;
+        uint32_t actorFlags = styleFlags(actor);
+        if (unlitActor || (actorFlags & PF_Modulated)) {
+            return;
+        }
+        float clampedGlow = std::clamp(0.5f * scaleGlow + static_cast<float>(glow) / 256.0f, 0.0f, 1.0f);
+        if (sameGeometry && !cache.groupsDirty && cache.cacheable && (cache.eye - view.location).sizeSquared() <= eyeLimit && cache.actorFlags == actorFlags && cache.unlitActor == unlitActor && cache.scaleGlow == scaleGlow && cache.glowScale == clampedGlow && sameVector(cache.ambient, ambient) && sameLights(cache.lights)) {
+            return;
+        }
+        const std::vector<Vector>& meshWorld = cache.world;
+        const std::vector<Vector>& meshNormals = cache.worldNormals;
+        cache.prelit.resize(meshWorld.size());
+        cache.prelitDone.assign(meshWorld.size(), 0);
+        for (const MeshTriangle& triangle : *triangleSource) {
+            uint32_t flags = triangle.polyFlags | actorFlags;
+            if (flags & (PF_Invisible | PF_Unlit | PF_Modulated)) {
+                continue;
+            }
+            for (int i = 0; i < 3; i++) {
+                size_t index = static_cast<size_t>(triangle.vertex[i]);
+                if (index >= meshWorld.size()) {
+                    break;
+                }
+                if (!cache.prelitDone[index]) {
+                    cache.prelit[index] = actorLight(lightActor, meshWorld[index], meshNormals[index], ambient, scaleGlow, false, &view.location);
+                    cache.prelitDone[index] = 1;
+                }
+            }
+        }
+        cache.prelitAmbient = ambient;
+        cache.prelitScaleGlow = scaleGlow;
+        cache.prelitFrame = sceneFrame;
+    }
+
+    void SceneRenderer::prepareAsyncActors(const View& view, UObject* viewActor, bool occlude)
+    {
+        DX_TRACE_SCOPE("DX_ActorPrewarm");
+        World* world = World::current;
+        bool levelTicked = !world || world->level != levelData.level || world->frame > 0;
+        for (UObject* actor : scratchCandidates) {
+            if (!actor || actor->destroyed || actor->hasClassBit(CLS_Decal)) {
+                continue;
+            }
+            if (occlude && levelData.levelInfo && levelTicked && world && world->level == levelData.level && !occlusionUnconfirmed.count(actor) && actor->hasClassBit(CLS_Pawn) && actor != viewActor) {
+                Vector target = actor::Location(actor);
+                OcclusionState& los = occlusion[actor];
+                if (los.losFrame == 0
+                    || (sceneFrame - los.losFrame) >= 6
+                    || (target - los.losPawnLoc).sizeSquared() > 16.0f
+                    || (view.location - los.losViewLoc).sizeSquared() > 16.0f) {
+                    float halfH = actor::CollisionHeight(actor) * 0.75f;
+                    bool visible = world->fastLineCheck(target, view.location);
+                    if (!visible && halfH > 1.0f) {
+                        visible = world->fastLineCheck(Vector { target.x, target.y, target.z + halfH }, view.location)
+                            || world->fastLineCheck(Vector { target.x, target.y, target.z - halfH }, view.location);
+                    }
+                    los.losPawnLoc = target;
+                    los.losViewLoc = view.location;
+                    los.losFrame = sceneFrame;
+                    los.losVisible = visible;
+                }
+            }
+            if (actor::DrawType(actor) != DT_Mesh) {
+                continue;
+            }
+            UObject* meshObject = actor::Mesh(actor);
+            if (!meshObject || !meshObject->loaded || !meshObject->data) {
+                continue;
+            }
+            UMesh* mesh = cast<UMesh>(meshObject);
+            if (!mesh || mesh->frameVerts <= 0) {
+                continue;
+            }
+            UObject* animSource = actor;
+            UObject* owner = actor::Owner(actor);
+            if (actor::bAnimByOwner(actor) && owner && owner->data) {
+                animSource = owner;
+            }
+            const Vector location = actor::Location(actor);
+            const Vector prePivot = actor::PrePivot(actor);
+            const Rotator rot = actor::Rotation(actor);
+            const float drawScale = actor::DrawScale(actor);
+            MeshDrawCache& actorCache = meshDrawCaches[{ actor, mesh, actor, false }];
+            MeshTransform transform;
+            if (actorCache.valid && actorCache.hasRawTransform && sameVector(actorCache.rawLocation, location) && sameVector(actorCache.rawPrePivot, prePivot) && actorCache.rawRotation.pitch == rot.pitch && actorCache.rawRotation.yaw == rot.yaw && actorCache.rawRotation.roll == rot.roll && actorCache.rawDrawScale == drawScale) {
+                transform = actorCache.transform;
+            } else {
+                Coords rotation = rotationAxes(rot);
+                transform.origin = location + prePivot;
+                transform.x = rotation.xAxis * drawScale;
+                transform.y = rotation.yAxis * drawScale;
+                transform.z = rotation.zAxis * drawScale;
+                actorCache.rawLocation = location;
+                actorCache.rawPrePivot = prePivot;
+                actorCache.rawRotation = rot;
+                actorCache.rawDrawScale = drawScale;
+                actorCache.hasRawTransform = true;
+            }
+            prewarmMesh(actor, actor, mesh, animSource, transform, view, &actorCache);
+            ULodMesh* lodMesh = cast<ULodMesh>(mesh);
+            if (lodMesh && !lodMesh->specialFaces.empty() && actor->hasClassBit(CLS_Pawn)) {
+                UObject* weapon = pawn::Weapon(actor);
+                if (weapon && weapon->data && !weapon->destroyed) {
+                    UObject* weaponMeshObject = inventory::ThirdPersonMesh(weapon);
+                    if (weaponMeshObject && weaponMeshObject->loaded && weaponMeshObject->data) {
+                        UMesh* weaponMesh = cast<UMesh>(weaponMeshObject);
+                        if (weaponMesh && weaponMesh->frameVerts > 0) {
+                            const std::vector<Vector>& attachWorld = actorCache.world;
+                            const MeshFace& face = lodMesh->specialFaces.front();
+                            Vector corners[3];
+                            bool validAttach = true;
+                            for (int i = 0; i < 3; i++) {
+                                size_t index = face.wedge[i];
+                                if (!lodMesh->remapAnimVerts.empty() && index < lodMesh->remapAnimVerts.size()) {
+                                    index = lodMesh->remapAnimVerts[index];
+                                }
+                                if (index >= attachWorld.size()) {
+                                    validAttach = false;
+                                    break;
+                                }
+                                corners[i] = attachWorld[index];
+                            }
+                            if (validAttach) {
+                                float scale = inventory::ThirdPersonScale(weapon);
+                                if (scale <= 0) {
+                                    scale = 1;
+                                }
+                                Vector axisX = (corners[1] - corners[0]).normal();
+                                Vector axisY = axisX.cross(corners[2] - corners[0]).normal();
+                                Vector axisZ = axisX.cross(axisY).normal();
+                                MeshTransform attach;
+                                attach.origin = (corners[0] + corners[2]) * 0.5f;
+                                attach.x = axisX * scale;
+                                attach.y = axisY * scale;
+                                attach.z = axisZ * scale;
+                                prewarmMesh(weapon, actor, weaponMesh, weapon, attach, view, nullptr);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4807,6 +5715,7 @@ namespace dx {
         }
 #endif
         float ta1 = nowMs();
+        const bool profileBatches = batchProfiling && view.recursion == 0;
         std::vector<UObject*>& decals = scratchDecals;
         decals.clear();
         for (UObject* actor : candidates) {
@@ -4814,6 +5723,7 @@ namespace dx {
                 decals.push_back(actor);
                 continue;
             }
+            const float visibilityStart = profileBatches ? nowMs() : 0.0f;
             bool allowRenderTime = levelData.levelInfo && levelTicked && !(occlude && occlusionUnconfirmed.count(actor));
 #ifdef __ANDROID__
             if (allowRenderTime && world && world->level == levelData.level && actor->hasClassBit(CLS_Pawn) && actor != viewActor) {
@@ -4843,11 +5753,14 @@ namespace dx {
             if (allowRenderTime) {
                 actor::LastRenderTime(actor) = levelinfo::TimeSeconds(levelData.levelInfo);
             }
+            if (profileBatches) {
+                frameStats.actVisibilityMs += nowMs() - visibilityStart;
+            }
             orderActor = actor;
             orderView = &view;
             orderLeaf = -1;
             orderReady = false;
-            drawActor(actor, view);
+            drawActor(actor, view, profileBatches);
         }
         orderActor = nullptr;
         orderView = nullptr;
@@ -4856,6 +5769,7 @@ namespace dx {
         float ta2 = nowMs();
         device->setOcclusionSource(view.recursion > 0 ? OcclusionSource::None : OcclusionSource::World);
         flushBatches(brushBatches);
+        const float brushEnd = profileBatches ? nowMs() : 0.0f;
         for (UObject* actor : decals) {
             drawDecal(actor, view);
         }
@@ -4865,8 +5779,13 @@ namespace dx {
             device->setDepthWrite(true);
         }
         device->setOcclusionSource(view.recursion > 0 ? OcclusionSource::None : OcclusionSource::Mesh);
-        int batchesCount = flushMeshBatches();
+        const float decalEnd = profileBatches ? nowMs() : 0.0f;
+        int batchesCount = flushMeshBatches(profileBatches ? &frameStats.actMeshFlush : nullptr);
         float ta3 = nowMs();
+        if (profileBatches) {
+            frameStats.actBrushFlushMs = brushEnd - ta2;
+            frameStats.actDecalFlushMs = decalEnd - brushEnd;
+        }
         if (view.recursion == 0) {
             frameStats.actCandMs = ta1 - ta0;
             frameStats.actEmitMs = ta2 - ta1;
@@ -4907,6 +5826,7 @@ namespace dx {
             frameStats = {};
         }
         sceneFrame++;
+        cachedMatrixTexture = matrixTexture(World::current ? World::current->player() : nullptr);
         int bottom = frameHeight - y - height;
         device->setViewport(x, bottom, width, height);
         viewAspect = static_cast<float>(width) / static_cast<float>(height);
@@ -4920,7 +5840,8 @@ namespace dx {
         viewportHeight = height;
         View view = makeView(location, rotation, fov, sceneNearPlane);
         bool wireframe = renderMode == RenderMode::Wireframe;
-        view.zoneMask = wireframe ? ~0ull : visibleZones(pointZone(location));
+        const uint8_t viewZone = wireframe ? 0 : pointZone(location);
+        view.zoneMask = wireframe ? ~0ull : visibleZones(viewZone);
         if (levelData.model && levelData.levelInfo) {
             for (size_t zone = 0; zone < levelData.model->zones.size(); zone++) {
                 if (view.zoneMask & (1ull << (zone & 63))) {
@@ -4929,12 +5850,25 @@ namespace dx {
             }
         }
         view.fog = true;
-        collectMoverMirrors(actors);
+        const float moverStart = batchProfiling ? nowMs() : 0.0f;
+        {
+            DX_TRACE_SCOPE("DX_RenderMoverMirrors");
+            collectMoverMirrors(actors);
+        }
+        if (batchProfiling && fullFrame) {
+            frameStats.moverMirrorsMs = nowMs() - moverStart;
+        }
+        SkyActorSelection skySelection;
+        if (skyActorsWithLights && levelData.hasBackdrop && !wireframe) {
+            if (UObject* skyZone = frameSkyZone(zoneActor(viewZone))) {
+                skySelection.zoneIndex = pointZone(actor::Location(skyZone));
+            }
+        }
         if (!wireframe) {
             float lightsAsyncMs = 0.0f;
-            worker.run([this, &actors, location, &lightsAsyncMs]() {
+            worker.run([this, &actors, &location, &lightsAsyncMs, &skySelection]() {
                 float tl0 = profNowMs();
-                collectLights(actors);
+                collectLights(actors, skySelection.zoneIndex != 0 ? &skySelection : nullptr);
                 collectDynamicLights(location);
                 lightsAsyncMs = profNowMs() - tl0;
             });
@@ -4946,7 +5880,10 @@ namespace dx {
                     frameStats.occludeMs = nowMs() - to0;
                 }
             }
-            worker.wait();
+            {
+                DX_TRACE_SCOPE("DX_RenderLightWait");
+                worker.wait();
+            }
             if (fullFrame) {
                 frameStats.lightsMs = lightsAsyncMs;
             }
@@ -4962,7 +5899,7 @@ namespace dx {
         if (levelData.hasBackdrop && !wireframe) {
             DX_TRACE_SCOPE("DX_Sky");
             float ts0 = nowMs();
-            drawSky(view, actors, viewActor);
+            drawSky(view, actors, viewActor, &skySelection);
             device->setDepthWrite(true);
             device->clear(false, true, 1.0f);
             if (fullFrame) {
@@ -4970,12 +5907,19 @@ namespace dx {
             }
         }
         if ((!levelData.mirrors.empty() || !moverMirrors.empty()) && !wireframe && view.visibility) {
+            const float mirrorStart = batchProfiling ? nowMs() : 0.0f;
             if (drawMirrors(view, actors)) {
                 device->setDepthWrite(true);
                 device->clear(false, true, 1.0f);
             }
+            if (batchProfiling && fullFrame) {
+                frameStats.mirrorsMs = nowMs() - mirrorStart;
+            }
         }
-        collectVolumetrics(view);
+        {
+            DX_TRACE_SCOPE("DX_RenderVolumetrics");
+            collectVolumetrics(view);
+        }
         if (wireframe) {
             drawWireframe(view, actors, viewActor);
         } else {
@@ -4990,7 +5934,10 @@ namespace dx {
                 }
             }
             float tc0 = nowMs();
-            drawCoronas(view, x, y, width, height);
+            {
+                DX_TRACE_SCOPE("DX_RenderCoronas");
+                drawCoronas(view, x, y, width, height);
+            }
             if (fullFrame) {
                 frameStats.coronasMs = nowMs() - tc0;
             }

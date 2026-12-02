@@ -27,6 +27,7 @@ namespace dx {
         TextureCache& operator=(const TextureCache&) = delete;
 
         void beginFrame(double time);
+        void prepareProcedural(double nextTime);
         UTexture* animated(UTexture* texture);
         const GLTextureInfo* get(UTexture* texture);
         const GLTextureInfo* getMasked(UTexture* texture);
@@ -46,6 +47,11 @@ namespace dx {
             uint32_t width = 0;
             uint32_t height = 0;
             uint8_t nextSlot = 0;
+            std::vector<uint8_t> preparedRgba;
+            uint64_t preparedFrame = 0;
+            uint32_t preparedWidth = 0;
+            uint32_t preparedHeight = 0;
+            bool preparedChanged = false;
         };
 
         std::unordered_map<UTexture*, GLTextureInfo> textures;

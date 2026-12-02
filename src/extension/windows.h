@@ -12,6 +12,7 @@ namespace dx::extension {
 
     class UWindow : public UObject {
     public:
+        UWindow() { typeBits |= OBJ_Window; }
         UWindow* parent();
         UWindow* firstChild();
         UWindow* lastChild();
@@ -126,10 +127,13 @@ namespace dx::extension {
     };
 
     class UTabGroupWindow : public UWindow {
+    public:
+        UTabGroupWindow() { typeBits |= OBJ_TabGroupWindow; }
     };
 
     class UModalWindow : public UTabGroupWindow {
     public:
+        UModalWindow() { typeBits |= OBJ_ModalWindow; }
         void initWindow() override;
         bool keyPressed(const std::string& key) override;
         void visibilityChanged(bool visible) override;
@@ -138,6 +142,7 @@ namespace dx::extension {
 
     class URootWindow : public UModalWindow {
     public:
+        URootWindow() { typeBits |= OBJ_RootWindow; }
         void tick(float deltaSeconds) override;
         UWindow* topModal();
         bool isTraversable(UWindow* window, bool checkModal);
@@ -576,4 +581,54 @@ namespace dx::extension {
     void measureText(const TextContext& context, float wrapWidth, const std::string& text, float& outWidth, float& outHeight);
     std::vector<TextRow> textRows(const TextContext& context, float wrapWidth, const std::string& text);
     void measureString(UObject* font, const std::string& text, float& width, float& height);
+}
+
+namespace dx {
+    template <>
+    inline extension::UWindow* cast<extension::UWindow>(UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_Window)) ? static_cast<extension::UWindow*>(object) : nullptr;
+    }
+
+    template <>
+    inline const extension::UWindow* cast<extension::UWindow>(const UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_Window)) ? static_cast<const extension::UWindow*>(object) : nullptr;
+    }
+
+    template <>
+    inline extension::UTabGroupWindow* cast<extension::UTabGroupWindow>(UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_TabGroupWindow)) ? static_cast<extension::UTabGroupWindow*>(object) : nullptr;
+    }
+
+    template <>
+    inline const extension::UTabGroupWindow* cast<extension::UTabGroupWindow>(const UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_TabGroupWindow)) ? static_cast<const extension::UTabGroupWindow*>(object) : nullptr;
+    }
+
+    template <>
+    inline extension::UModalWindow* cast<extension::UModalWindow>(UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_ModalWindow)) ? static_cast<extension::UModalWindow*>(object) : nullptr;
+    }
+
+    template <>
+    inline const extension::UModalWindow* cast<extension::UModalWindow>(const UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_ModalWindow)) ? static_cast<const extension::UModalWindow*>(object) : nullptr;
+    }
+
+    template <>
+    inline extension::URootWindow* cast<extension::URootWindow>(UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_RootWindow)) ? static_cast<extension::URootWindow*>(object) : nullptr;
+    }
+
+    template <>
+    inline const extension::URootWindow* cast<extension::URootWindow>(const UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_RootWindow)) ? static_cast<const extension::URootWindow*>(object) : nullptr;
+    }
 }

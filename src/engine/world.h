@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace dx {
@@ -59,6 +60,15 @@ namespace dx {
         World& operator=(const World&) = delete;
 
         static World* current;
+#ifdef __ANDROID__
+        static inline bool useBasedActorIndex = true;
+        static inline bool reuseBasedActorIndex = true;
+        static inline bool useCyclePawnIndex = true;
+#else
+        static inline bool useBasedActorIndex = false;
+        static inline bool reuseBasedActorIndex = false;
+        static inline bool useCyclePawnIndex = false;
+#endif
 
         bool loadMap(const std::string& url);
         std::vector<TravelActor> collectTravel();
@@ -88,6 +98,8 @@ namespace dx {
         UObject* zoneAt(const Vector& location, int32_t* leaf, uint8_t* zoneNumber);
         int32_t pointLeaf(const Vector& location);
         std::shared_ptr<const std::vector<UObject*>> liveActors();
+        UObject* nextCycledPawn(size_t& slot, size_t& limit, size_t& scanned);
+        UObject* nextCycledActor(const UClass* cls, size_t& slot, size_t& limit, size_t& scanned);
 
         bool tickActor(UObject* actor, float deltaSeconds);
         void tickPawnSenses(UObject* pawn, float deltaSeconds);
@@ -101,8 +113,15 @@ namespace dx {
         UObject* viewport = nullptr;
         std::vector<UObject*> actors;
         CollisionHash collisionHash;
+        bool collisionPreSynced = false;
+        void preSyncCollisionHash()
+        {
+            collisionHash.sync(actors, firstDynamicActor);
+            collisionPreSynced = true;
+        }
         DecalRegistry decals;
         uint64_t actorsVersion = 0;
+        uint64_t moverActorsVersion = 0;
         float timeSeconds = 0;
         float pendingSeconds = 0;
         double realTime = 0;
@@ -132,15 +151,33 @@ namespace dx {
         bool profDetail = false;
         float profTickActorVmMs = 0;
         int profTickVmCount = 0;
+        int profBasedIndexBuilds = 0;
+        int profBasedIndexReuses = 0;
         float profTickTopMs = 0;
         const char* profTickTopClass = "";
         float profTickPhysMs = 0;
         std::unordered_map<UClass*, std::pair<float, int>> profClassStats;
 
     private:
+        friend void setBase(UObject* a, UObject* newBase, bool notify);
+
+        uint64_t baseRelationsVersion = 0;
+        uint64_t basedActorIndexVersion = 0;
+        uint32_t basedActorIndexFrame = 0;
+        std::shared_ptr<const std::vector<UObject*>> basedActorSnapshot;
+        struct BasedActorEntry {
+            UObject* const* baseSlot;
+            UObject* base;
+        };
+        std::vector<BasedActorEntry> basedActorEntries;
+        std::unordered_map<UObject*, std::vector<size_t>> basedActorIndices;
+        std::vector<size_t> basedIndexScratch;
         std::shared_ptr<const std::vector<UObject*>> liveActorsCache;
         uint64_t liveActorsVersion = 0;
         uint64_t liveActorsDestroys = 0;
+        uint64_t actorDestroySeq = 0;
+        std::unordered_map<const UClass*, std::vector<size_t>> cycleClassSlots;
+        uint64_t cycleClassVersion = ~uint64_t{0};
     };
 
     namespace engine {

@@ -178,6 +178,7 @@ namespace dx {
 
     class UModel : public UPrimitive {
     public:
+        UModel() { typeBits |= OBJ_Model; }
         void serialize(Reader& reader, Linker& source) override;
 
         std::vector<Vector> vectors;
@@ -234,5 +235,17 @@ namespace dx {
     inline const UTexture* cast<UTexture>(const UObject* object)
     {
         return (object && (object->typeBits & OBJ_Texture)) ? static_cast<const UTexture*>(object) : nullptr;
+    }
+
+    template <>
+    inline UModel* cast<UModel>(UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_Model)) ? static_cast<UModel*>(object) : nullptr;
+    }
+
+    template <>
+    inline const UModel* cast<UModel>(const UObject* object)
+    {
+        return (object && (object->typeBits & OBJ_Model)) ? static_cast<const UModel*>(object) : nullptr;
     }
 }

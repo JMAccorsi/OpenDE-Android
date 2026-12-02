@@ -72,6 +72,7 @@ namespace dx {
         staleScratch.clear();
         nextOrder = 0;
         syncedStaticCount = 0;
+        syncedDynamicCount = 0;
     }
 
     void CollisionHash::insert(uint32_t slot)
@@ -174,13 +175,42 @@ namespace dx {
             entry.live = true;
             actor->collisionSlot = static_cast<int32_t>(slot);
         }
-        if (isBrush(actor)) {
-            Entry& entry = entries[slot];
-            const Vector loc = actor::Location(actor);
-            const Rotator rot = actor::Rotation(actor);
-            if (entry.placed && entry.hasBrushCache && entry.lastBrushLoc == loc && entry.lastBrushRot == rot) {
+        Entry& entry = entries[slot];
+        if (entry.placed) {
+            if (entry.hasCylinderCache) {
+                const Vector location = actor::Location(actor);
+                const float radius = actor::CollisionRadius(actor);
+                const float height = actor::CollisionHeight(actor);
+                if (entry.lastBrushLoc == location && entry.lastRadius == radius && entry.lastHeight == height) {
+                    return static_cast<int32_t>(slot);
+                }
+                entry.lastBrushLoc = location;
+                entry.lastRadius = radius;
+                entry.lastHeight = height;
+                place(slot, { location.x - radius, location.y - radius, location.z - height }, { location.x + radius, location.y + radius, location.z + height }, true);
                 return static_cast<int32_t>(slot);
             }
+            if (entry.hasBrushCache) {
+                const Vector loc = actor::Location(actor);
+                const Rotator rot = actor::Rotation(actor);
+                if (entry.lastBrushLoc == loc && entry.lastBrushRot == rot) {
+                    return static_cast<int32_t>(slot);
+                }
+                entry.lastBrushLoc = loc;
+                entry.lastBrushRot = rot;
+                Vector min;
+                Vector max;
+                if (brushBounds(actor, min, max)) {
+                    place(slot, min, max, true);
+                } else {
+                    place(slot, {}, {}, false);
+                }
+                return static_cast<int32_t>(slot);
+            }
+        }
+        if (isBrush(actor)) {
+            const Vector loc = actor::Location(actor);
+            const Rotator rot = actor::Rotation(actor);
             entry.lastBrushLoc = loc;
             entry.lastBrushRot = rot;
             entry.hasBrushCache = true;
@@ -196,6 +226,10 @@ namespace dx {
         Vector location = actor::Location(actor);
         float radius = actor::CollisionRadius(actor);
         float height = actor::CollisionHeight(actor);
+        entry.lastBrushLoc = location;
+        entry.lastRadius = radius;
+        entry.lastHeight = height;
+        entry.hasCylinderCache = true;
         place(slot, { location.x - radius, location.y - radius, location.z - height }, { location.x + radius, location.y + radius, location.z + height }, true);
         return static_cast<int32_t>(slot);
     }
@@ -226,19 +260,50 @@ namespace dx {
         syncStamp++;
         const bool skipStatic = firstDynamic > 0 && syncedStaticCount == firstDynamic && firstDynamic <= actors.size();
         const size_t start = skipStatic ? firstDynamic : 0;
+        size_t seenExistingDynamic = 0;
+        size_t totalDynamic = 0;
         for (size_t i = start; i < actors.size(); i++) {
+            if (i + 4 < actors.size() && actors[i + 4]) {
+                __builtin_prefetch(actors[i + 4], 0, 1);
+            }
+            if (i + 3 < actors.size() && actors[i + 3] && actors[i + 3]->data) {
+                __builtin_prefetch(actors[i + 3]->data, 0, 1);
+            }
             UObject* actor = actors[i];
             if (!actor) {
                 continue;
             }
+            const bool hadSlot = actor->collisionSlot >= 0;
+            if (!hadSlot && (!actor->data || actor->destroyed || !actor->hasClassBit(CLS_Actor) || actor::bDeleteMe(actor) || !actor::bCollideActors(actor))) {
+                continue;
+            }
             int32_t slot = updateSlot(actor);
             if (slot >= 0) {
-                entries[static_cast<size_t>(slot)].order = i;
-                entries[static_cast<size_t>(slot)].seen = syncStamp;
+                Entry& entry = entries[static_cast<size_t>(slot)];
+                const bool wasDynamic = hadSlot && entry.order >= firstDynamic && entry.seen != syncStamp;
+                if (skipStatic) {
+                    if (wasDynamic) {
+                        seenExistingDynamic++;
+                    }
+                    totalDynamic++;
+                }
+                entry.order = i;
+                entry.seen = syncStamp;
             }
         }
         if (!skipStatic && firstDynamic > 0 && firstDynamic <= actors.size()) {
             syncedStaticCount = firstDynamic;
+            syncedDynamicCount = 0;
+            for (const Entry& entry : entries) {
+                if (entry.live && entry.order >= firstDynamic) {
+                    syncedDynamicCount++;
+                }
+            }
+        }
+        if (skipStatic && seenExistingDynamic == syncedDynamicCount) {
+            syncedDynamicCount = totalDynamic;
+            nextOrder = actors.size();
+            return;
         }
         staleScratch.clear();
         for (const Entry& entry : entries) {
@@ -248,6 +313,9 @@ namespace dx {
         }
         for (UObject* actor : staleScratch) {
             remove(actor);
+        }
+        if (skipStatic) {
+            syncedDynamicCount = totalDynamic;
         }
         nextOrder = actors.size();
     }

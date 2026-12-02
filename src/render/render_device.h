@@ -204,6 +204,7 @@ namespace dx {
         virtual bool queryResult(uint32_t query, bool& visible) = 0;
 
         virtual void beginTextureFrame(double time) = 0;
+        virtual void prepareProceduralTextures(double /*nextTime*/) {}
         virtual UTexture* animated(UTexture* texture) = 0;
         virtual const GLTextureInfo* texture(UTexture* texture) = 0;
         virtual uint32_t whiteTexture() = 0;
@@ -218,5 +219,9 @@ namespace dx {
         virtual void beginCanvas(int width, int height) = 0;
         virtual void flushCanvas() = 0;
         virtual void frameCounters(int32_t& drawCalls, int32_t& triangles, int32_t& lightmapUploads) const = 0;
+        virtual void canvasCounters(int32_t& batches, int32_t& verts, int32_t& samplerSwitches, int32_t& scissorSwitches, int32_t& texSwitches, int32_t& stateSwitches) const
+        {
+            batches = verts = samplerSwitches = scissorSwitches = texSwitches = stateSwitches = 0;
+        }
     };
 }

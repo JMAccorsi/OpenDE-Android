@@ -126,6 +126,11 @@ namespace dx {
         OBJ_Texture = 1 << 4,
         OBJ_Mesh = 1 << 5,
         OBJ_LodMesh = 1 << 6,
+        OBJ_Model = 1 << 7,
+        OBJ_Window = 1 << 8,
+        OBJ_TabGroupWindow = 1 << 9,
+        OBJ_ModalWindow = 1 << 10,
+        OBJ_RootWindow = 1 << 11,
     };
 
     class UField : public UObject {
@@ -186,7 +191,12 @@ namespace dx {
         bool linked = false;
 
     private:
-        mutable std::unordered_map<Name, UProperty*> propertyIndex;
+        struct PropertySlot {
+            uint32_t key = 0;
+            UProperty* property = nullptr;
+        };
+        mutable std::vector<PropertySlot> propertyTable;
+        mutable uint32_t propertyMask = 0;
         mutable size_t propertyIndexSize = 0;
         mutable UProperty* const* propertyIndexData = nullptr;
     };

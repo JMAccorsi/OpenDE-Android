@@ -7,6 +7,10 @@
 #include <string_view>
 
 namespace dx {
+    namespace detail {
+        inline uint32_t gNameCount = 1;
+    }
+
     class Name {
     public:
         Name() = default;
@@ -28,6 +32,15 @@ namespace dx {
     private:
         uint32_t id = 0;
     };
+
+    inline Name Name::fromIndex(uint32_t index)
+    {
+        Name name;
+        if (index < detail::gNameCount) {
+            name.id = index;
+        }
+        return name;
+    }
 }
 
 template <>

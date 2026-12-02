@@ -130,8 +130,18 @@ if(NOT ANDROID)
   endif()
 endif()
 
+option(OPENDE_PGO_GEN "Build with Clang PGO instrumentation" OFF)
+set(OPENDE_PGO_USE "" CACHE FILEPATH "Path to merged .profdata for Clang PGO")
+
 foreach(tgt ${DX_TARGETS})
   target_compile_options(${tgt} PRIVATE ${DEUSEX_WARNINGS})
+
+  if(OPENDE_PGO_GEN AND tgt MATCHES "^(dx-engine|dx-render|deusex)$")
+    target_compile_options(${tgt} PRIVATE -fprofile-generate=/storage/emulated/0/OpenDE/pgo)
+    target_compile_definitions(${tgt} PRIVATE OPENDE_PGO_GEN=1)
+  elseif(OPENDE_PGO_USE AND tgt MATCHES "^(dx-engine|dx-render|deusex)$")
+    target_compile_options(${tgt} PRIVATE -fprofile-use=${OPENDE_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+  endif()
 
   if(SANITIZER_FLAGS)
     target_compile_options(${tgt} PRIVATE ${SANITIZER_FLAGS} -fno-omit-frame-pointer -g)
@@ -142,6 +152,12 @@ foreach(tgt ${DX_TARGETS})
     $<$<CONFIG:Debug>:-D_GLIBCXX_ASSERTIONS>
   )
 endforeach()
+
+if(OPENDE_PGO_GEN)
+  target_link_options(deusex PRIVATE -fprofile-generate=/storage/emulated/0/OpenDE/pgo)
+elseif(OPENDE_PGO_USE)
+  target_link_options(deusex PRIVATE -fprofile-use=${OPENDE_PGO_USE})
+endif()
 
 if(NOT EMSCRIPTEN AND NOT ANDROID)
   target_link_options(deusex PRIVATE -static-libstdc++ -static-libgcc)

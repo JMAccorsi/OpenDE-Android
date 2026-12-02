@@ -414,16 +414,47 @@ namespace dx {
 
     UProperty* UStruct::findProperty(Name propertyName) const
     {
-        if (propertyIndexSize != properties.size() || propertyIndexData != properties.data()) {
-            propertyIndex.clear();
-            for (UProperty* property : properties) {
-                propertyIndex[property->name] = property;
+        const size_t count = properties.size();
+        UProperty* const* data = properties.data();
+        if (count <= 12) {
+            for (size_t i = 0; i < count; i++) {
+                if (data[i]->name == propertyName) {
+                    return data[i];
+                }
             }
-            propertyIndexSize = properties.size();
-            propertyIndexData = properties.data();
+            return nullptr;
         }
-        auto it = propertyIndex.find(propertyName);
-        return it == propertyIndex.end() ? nullptr : it->second;
+        if (propertyIndexSize != count || propertyIndexData != data) {
+            size_t cap = 32;
+            while (cap < count * 2) {
+                cap <<= 1;
+            }
+            propertyMask = static_cast<uint32_t>(cap - 1);
+            propertyTable.assign(cap, PropertySlot {});
+            for (size_t i = 0; i < count; i++) {
+                UProperty* prop = data[i];
+                const uint32_t key = prop->name.index();
+                uint32_t slot = (key * 2654435761u) & propertyMask;
+                while (propertyTable[slot].property) {
+                    slot = (slot + 1) & propertyMask;
+                }
+                propertyTable[slot] = { key, prop };
+            }
+            propertyIndexSize = count;
+            propertyIndexData = data;
+        }
+        const uint32_t key = propertyName.index();
+        uint32_t slot = (key * 2654435761u) & propertyMask;
+        while (true) {
+            const PropertySlot& entry = propertyTable[slot];
+            if (!entry.property) {
+                return nullptr;
+            }
+            if (entry.key == key) {
+                return entry.property;
+            }
+            slot = (slot + 1) & propertyMask;
+        }
     }
 
     std::vector<UProperty*> UStruct::fieldOrder() const

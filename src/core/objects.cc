@@ -1,5 +1,7 @@
 #include "core/objects.h"
 
+#include "core/vm.h"
+
 #include "core/config.h"
 #include "core/vm.h"
 #include "engine/reader.h"
@@ -536,6 +538,7 @@ namespace dx {
             reg.retired.push_back(std::move(it->second));
             reg.linkers.erase(it);
             reg.packageObjects.erase(packageName);
+            vm::invalidatePropertyCache();
         }
 
         Linker* findLinker(Name packageName)
