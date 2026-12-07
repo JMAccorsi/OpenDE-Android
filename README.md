@@ -4,7 +4,7 @@
 
 <img src="assets/opende-logo.png" alt="OpenDE" width="560" />
 
-<h3>Native Android Port of OpenDE — <em>Deus Ex</em> (2000) on SDL3 &amp; OpenGL ES 3.2</h3>
+<h3>Native Android Port of OpenDE — <em>Deus Ex</em> (2000)</h3>
 
 <p>
   <a href="https://github.com/JMAccorsi/OpenDE-Android/releases"><img src="https://img.shields.io/github/v/release/JMAccorsi/OpenDE-Android?include_prereleases&style=for-the-badge&logo=android&logoColor=white&color=1f6feb" alt="Latest Release" /></a>
