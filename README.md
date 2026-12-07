@@ -7,7 +7,7 @@
 <h3>Native Android Port of OpenDE — <em>Deus Ex</em> (2000) on SDL3 &amp; OpenGL ES 3.2</h3>
 
 <p>
-  <a href="https://github.com/JMAccorsi/OpenDE/releases"><img src="https://img.shields.io/github/v/release/JMAccorsi/OpenDE?include_prereleases&style=for-the-badge&logo=android&logoColor=white&color=1f6feb" alt="Latest Release" /></a>
+  <a href="https://github.com/JMAccorsi/OpenDE-Android/releases"><img src="https://img.shields.io/github/v/release/JMAccorsi/OpenDE-Android?include_prereleases&style=for-the-badge&logo=android&logoColor=white&color=1f6feb" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Renderer-OpenGL%20ES%203.2-5586A4?style=for-the-badge&logo=opengl&logoColor=white" alt="OpenGL ES 3.2" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="MIT License" /></a>
@@ -49,7 +49,7 @@
 
 > **Requirements:** Android 8.0+ (API 26+) on an `arm64-v8a` device.
 
-1. **Install the APK** — Download the latest `openDE-v*-arm64-v8a.apk` from the **[Releases](https://github.com/JMAccorsi/OpenDE/releases)** page.
+1. **Install the APK** — Download the latest `openDE-v*-arm64-v8a.apk` from the **[Releases](https://github.com/JMAccorsi/OpenDE-Android/releases)** page.
 2. **Add your game data** — Launch **OpenDE** and open **Install & Updates...** (or follow the first-run wizard) to choose one of three methods:
    - **Steam:** Sign in via Steam Guard QR code or credentials to download *Deus Ex GOTY* (App `6910` / Depot `6911`).
    - **GOG Installer:** Pick your `setup_deus_ex_goty*.exe` file to extract it natively on-device.
