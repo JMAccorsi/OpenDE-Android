@@ -358,30 +358,62 @@ namespace dx {
                     frame += std::max(actor::AnimMinRate(a), actor::Velocity(a).size() * -rate) * seconds;
                 }
                 if (actor::bAnimNotify(a) && actor::Mesh(a)) {
-                    AnimInfo info;
-                    if (findAnim(actor::Mesh(a), actor::AnimSequence(a), info)) {
-                        float bestElapsed = 100000.0f;
-                        const std::pair<float, Name>* best = nullptr;
-                        for (const auto& notify : info.notifys) {
-                            if (oldFrame < notify.first && frame >= notify.first) {
-                                float elapsed = notify.first - oldFrame;
-                                if (!best || elapsed < bestElapsed) {
-                                    bestElapsed = elapsed;
-                                    best = &notify;
+                    if (World::fastTick) {
+                        if (UMesh* meshObj = cast<UMesh>(actor::Mesh(a))) {
+                            objects::ensureLoaded(meshObj);
+                            const AnimSequence* seq = meshObj->findSequence(actor::AnimSequence(a));
+                            if (seq && seq->numFrames > 0) {
+                                float bestElapsed = 100000.0f;
+                                const AnimNotify* best = nullptr;
+                                for (const AnimNotify& notify : seq->notifys) {
+                                    if (oldFrame < notify.time && frame >= notify.time) {
+                                        float elapsed = notify.time - oldFrame;
+                                        if (!best || elapsed < bestElapsed) {
+                                            bestElapsed = elapsed;
+                                            best = &notify;
+                                        }
+                                    }
+                                }
+                                if (best) {
+                                    seconds = seconds * (frame - best->time) / (frame - oldFrame);
+                                    frame = best->time;
+                                    UFunction* function = vm::findFunction(a, best->function);
+                                    if (function) {
+                                        vm::Call(a, function).run();
+                                    }
+                                    if (a->destroyed) {
+                                        return;
+                                    }
+                                    continue;
                                 }
                             }
                         }
-                        if (best) {
-                            seconds = seconds * (frame - best->first) / (frame - oldFrame);
-                            frame = best->first;
-                            UFunction* function = vm::findFunction(a, best->second);
-                            if (function) {
-                                vm::Call(a, function).run();
+                    } else {
+                        AnimInfo info;
+                        if (findAnim(actor::Mesh(a), actor::AnimSequence(a), info)) {
+                            float bestElapsed = 100000.0f;
+                            const std::pair<float, Name>* best = nullptr;
+                            for (const auto& notify : info.notifys) {
+                                if (oldFrame < notify.first && frame >= notify.first) {
+                                    float elapsed = notify.first - oldFrame;
+                                    if (!best || elapsed < bestElapsed) {
+                                        bestElapsed = elapsed;
+                                        best = &notify;
+                                    }
+                                }
                             }
-                            if (a->destroyed) {
-                                return;
+                            if (best) {
+                                seconds = seconds * (frame - best->first) / (frame - oldFrame);
+                                frame = best->first;
+                                UFunction* function = vm::findFunction(a, best->second);
+                                if (function) {
+                                    vm::Call(a, function).run();
+                                }
+                                if (a->destroyed) {
+                                    return;
+                                }
+                                continue;
                             }
-                            continue;
                         }
                     }
                 }

@@ -804,7 +804,7 @@ namespace dx {
             float x, y, z, w;
             float ax, ay, az;
         };
-        std::array<FrustumPlane, 13> planes;
+        std::array<FrustumPlane, 24> planes;
         int32_t planeCount = 0;
         auto addPlane = [&](const Vector& normal, const Vector& point) {
             planes[static_cast<size_t>(planeCount++)] = { normal.x, normal.y, normal.z, -normal.dot(point),
@@ -819,6 +819,19 @@ namespace dx {
             const Plane& cp = view.clipPlanes[static_cast<size_t>(i)];
             planes[static_cast<size_t>(planeCount++)] = { cp.x, cp.y, cp.z, cp.w,
                 std::abs(cp.x), std::abs(cp.y), std::abs(cp.z) };
+        }
+        const uint32_t clipOnlyMask = (1u << static_cast<uint32_t>(planeCount)) - 1u;
+        if (fastPrewarm && !view.cullPlanes.empty()) {
+            for (size_t i = 0; i < view.cullPlanes.size() && planeCount < 24; i++) {
+                const Plane& cp = view.cullPlanes[i];
+                if (view.clipCount > 0 && i + 1 == view.cullPlanes.size()
+                    && cp.x == view.clipPlanes[0].x && cp.y == view.clipPlanes[0].y
+                    && cp.z == view.clipPlanes[0].z && cp.w == view.clipPlanes[0].w) {
+                    continue;
+                }
+                planes[static_cast<size_t>(planeCount++)] = { cp.x, cp.y, cp.z, cp.w,
+                    std::abs(cp.x), std::abs(cp.y), std::abs(cp.z) };
+            }
         }
         auto distance = [](const FrustumPlane& plane, const Vector& point) {
             return plane.x * point.x + plane.y * point.y + plane.z * point.z + plane.w;
@@ -916,12 +929,12 @@ namespace dx {
             const bool backdrop = (flags & PF_FakeBackdrop) && levelData.hasBackdrop;
             const Vector* polyVerts = occPoints + node.polyStart;
             int32_t count = static_cast<int32_t>(node.polyCount);
-            if (planeMask != 0) {
+            uint32_t iter = planeMask & clipOnlyMask;
+            if (iter != 0) {
                 const Vector* src = polyVerts;
                 Vector* scratchDst = clipA;
                 Vector* scratchAlt = clipB;
                 float dists[64];
-                uint32_t iter = planeMask;
                 while (iter != 0 && count >= 3) {
                     const int32_t p = std::countr_zero(iter);
                     iter &= iter - 1;
@@ -1112,6 +1125,17 @@ namespace dx {
         for (const auto& [leaf, sequence] : visibility.leaves) {
             leafOrder[static_cast<size_t>(leaf)] = -sequence;
             levelData.leafStamp[static_cast<size_t>(leaf)] = visibleStamp;
+            if (fastCull && !levelData.visSubtreeStamp.empty() && static_cast<size_t>(leaf) + 1 < levelData.leafParentStart.size()) {
+                const int32_t start = levelData.leafParentStart[static_cast<size_t>(leaf)];
+                const int32_t end = levelData.leafParentStart[static_cast<size_t>(leaf) + 1];
+                for (int32_t k = start; k < end; ++k) {
+                    int32_t p = levelData.leafParents[static_cast<size_t>(k)];
+                    while (p >= 0 && levelData.visSubtreeStamp[static_cast<size_t>(p)] != visibleStamp) {
+                        levelData.visSubtreeStamp[static_cast<size_t>(p)] = visibleStamp;
+                        p = levelData.nodeParent[static_cast<size_t>(p)];
+                    }
+                }
+            }
         }
         for (const auto& [node, sequence] : visibility.culled) {
             levelData.cullOrder[static_cast<size_t>(node)] = -sequence;
@@ -1130,7 +1154,10 @@ namespace dx {
         if (leaf >= 0 && static_cast<size_t>(leaf) < levelData.leafStamp.size() && levelData.leafStamp[static_cast<size_t>(leaf)] == visibleStamp) {
             return true;
         }
-        std::vector<int32_t>& stack = scratchNodes;
+        if (fastCull && !levelData.visSubtreeStamp.empty() && levelData.visSubtreeStamp[0] != visibleStamp) {
+            return false;
+        }
+        static thread_local std::vector<int32_t> stack;
         stack.clear();
         stack.push_back(0);
         const bool useOcc = levelData.occNodes.size() == model->nodes.size();
@@ -1156,6 +1183,9 @@ namespace dx {
                 }
                 int32_t child = side ? front : back;
                 if (child > 0) {
+                    if (fastCull && !levelData.visSubtreeStamp.empty() && levelData.visSubtreeStamp[static_cast<size_t>(child)] != visibleStamp) {
+                        continue;
+                    }
                     if (useOcc) {
                         __builtin_prefetch(&occNodes[static_cast<size_t>(child)], 0, 1);
                     }
@@ -1298,6 +1328,9 @@ namespace dx {
                 }
                 const int32_t child = side ? node.front : node.back;
                 if (child > 0) {
+                    if (fastCull && !levelData.visSubtreeStamp.empty() && levelData.visSubtreeStamp[static_cast<size_t>(child)] != visibleStamp) {
+                        continue;
+                    }
                     if (sp >= 128) {
                         return false;
                     }
@@ -1743,6 +1776,36 @@ namespace dx {
             levelData.anyVolumetric = levelData.anyVolumetric || leaf.volumetric >= 0;
         }
         levelData.cullStamp.assign(model->nodes.size(), 0);
+        levelData.visSubtreeStamp.assign(model->nodes.size(), 0);
+        levelData.nodeParent.assign(model->nodes.size(), -1);
+        levelData.leafParentStart.assign(model->leaves.size() + 1, 0);
+        for (size_t i = 0; i < model->nodes.size(); ++i) {
+            const BspNode& n = model->nodes[i];
+            if (n.front > 0 && static_cast<size_t>(n.front) < model->nodes.size()) {
+                levelData.nodeParent[static_cast<size_t>(n.front)] = static_cast<int32_t>(i);
+            } else if (n.front <= 0 && n.leaf[1] >= 0 && static_cast<size_t>(n.leaf[1]) < model->leaves.size()) {
+                levelData.leafParentStart[static_cast<size_t>(n.leaf[1]) + 1]++;
+            }
+            if (n.back > 0 && static_cast<size_t>(n.back) < model->nodes.size()) {
+                levelData.nodeParent[static_cast<size_t>(n.back)] = static_cast<int32_t>(i);
+            } else if (n.back <= 0 && n.leaf[0] >= 0 && static_cast<size_t>(n.leaf[0]) < model->leaves.size()) {
+                levelData.leafParentStart[static_cast<size_t>(n.leaf[0]) + 1]++;
+            }
+        }
+        for (size_t l = 0; l < model->leaves.size(); ++l) {
+            levelData.leafParentStart[l + 1] += levelData.leafParentStart[l];
+        }
+        levelData.leafParents.assign(static_cast<size_t>(levelData.leafParentStart.back()), -1);
+        std::vector<int32_t> leafFill = levelData.leafParentStart;
+        for (size_t i = 0; i < model->nodes.size(); ++i) {
+            const BspNode& n = model->nodes[i];
+            if (n.front <= 0 && n.leaf[1] >= 0 && static_cast<size_t>(n.leaf[1]) < model->leaves.size()) {
+                levelData.leafParents[static_cast<size_t>(leafFill[static_cast<size_t>(n.leaf[1])]++)] = static_cast<int32_t>(i);
+            }
+            if (n.back <= 0 && n.leaf[0] >= 0 && static_cast<size_t>(n.leaf[0]) < model->leaves.size()) {
+                levelData.leafParents[static_cast<size_t>(leafFill[static_cast<size_t>(n.leaf[0])]++)] = static_cast<int32_t>(i);
+            }
+        }
         levelData.cullOrder.assign(model->nodes.size(), 0);
         nodeOrder.assign(model->nodes.size(), 0);
         leafOrder.assign(model->leaves.size(), 0);
@@ -2263,7 +2326,11 @@ namespace dx {
             drawLevelGeometry(view, false, [&]() {
                 asyncCandidates = true;
                 worker.run([this, &actors, &view, viewActor, occlude]() {
+                    const float tg0 = view.recursion == 0 ? profNowMs() : 0.0f;
                     gatherActorCandidates(actors, view, viewActor);
+                    if (view.recursion == 0) {
+                        frameStats.prewarmGatherMs = profNowMs() - tg0;
+                    }
                     if (view.recursion == 0 || (mirrorParallelPrewarm && parallelPrewarm && view.mirrored)) {
                         prepareAsyncActors(view, viewActor, occlude);
                     }
@@ -4697,7 +4764,10 @@ namespace dx {
                 targetSubset = -1;
             }
         }
-        if (cache.lodTarget != targetSubset) {
+        const bool lodChanged = (fastTick && !doMorph)
+            ? (cache.lodMorph || (doLod ? (!cache.lodTriangles || cache.lodVertexSubset != vertexSubset) : cache.lodTriangles))
+            : (cache.lodTarget != targetSubset);
+        if (lodChanged) {
             sameGeometry = false;
         }
         const std::vector<MeshTriangle>* triangleSource = &meshTriangles(mesh);
@@ -4737,7 +4807,7 @@ namespace dx {
                         lodAlphas[static_cast<size_t>(i)] = alpha;
                     }
                 }
-                if (cache.valid && cache.lodTriangles && cache.lodTarget == targetSubset && cache.lodVertexSubset == vertexSubset && cache.lodNonMorph == nonMorph && cache.lodMorph == doMorph) {
+                if (cache.valid && cache.lodTriangles && cache.lodVertexSubset == vertexSubset && cache.lodNonMorph == nonMorph && cache.lodMorph == doMorph && ((fastTick && !doMorph) || cache.lodTarget == targetSubset)) {
                     triangleSource = &cache.triangles;
                     reusedLodTriangles = true;
                 } else {
@@ -5653,12 +5723,12 @@ namespace dx {
         std::vector<UObject*>& deferred = scratchIterated;
         candidates.clear();
         deferred.clear();
-        auto considerActor = [&](UObject* actor) {
+        auto considerActorInto = [&](UObject* actor, std::vector<UObject*>& outCand, std::vector<UObject*>& outDef) {
             if (!actor || actor->destroyed) {
                 return;
             }
             if (!actor->data) {
-                deferred.push_back(actor);
+                outDef.push_back(actor);
                 return;
             }
             if (!actor->hasClassBit(CLS_Actor)) {
@@ -5670,7 +5740,7 @@ namespace dx {
             uint8_t drawType = actor::DrawType(actor);
             if (drawType != DT_Mesh && !(drawType == DT_Brush && actor->hasClassBit(CLS_Mover)) && !drawnAsSprite(drawType) && !actor->hasClassBit(CLS_Decal)) {
                 if (iteratorHook && (actor::RenderIteratorClass(actor) || actor::RenderInterface(actor))) {
-                    deferred.push_back(actor);
+                    outDef.push_back(actor);
                 }
                 return;
             }
@@ -5685,16 +5755,29 @@ namespace dx {
                 return;
             }
             if (iteratorHook && (actor::RenderIteratorClass(actor) || actor::RenderInterface(actor))) {
-                deferred.push_back(actor);
+                outDef.push_back(actor);
                 return;
             }
             if (drawType == DT_Mesh) {
                 UObject* meshObj = actor::Mesh(actor);
                 if (meshObj && !meshObj->data && !cast<UMesh>(meshObj)) {
-                    deferred.push_back(actor);
+                    outDef.push_back(actor);
                     return;
                 }
             } else if (drawType == DT_Brush) {
+                UObject* brushObj = actor::Brush(actor);
+                if (brushObj && ((!brushObj->loaded && !brushObj->data) || !cast<UModel>(brushObj))) {
+                    outDef.push_back(actor);
+                    return;
+                }
+            } else if (false) {
+                UObject* meshObj = actor::Mesh(actor);
+                if (meshObj && !meshObj->data && !cast<UMesh>(meshObj)) {
+                    deferred.push_back(actor);
+                    return;
+                }
+            }
+            if (false) {
                 UObject* brushObj = actor::Brush(actor);
                 if (brushObj && !cast<UModel>(brushObj)) {
                     deferred.push_back(actor);
@@ -5719,7 +5802,10 @@ namespace dx {
                 return;
             }
 #endif
-            candidates.push_back(actor);
+            outCand.push_back(actor);
+        };
+        auto considerActor = [&](UObject* actor) {
+            considerActorInto(actor, candidates, deferred);
         };
         World* world = World::current;
         const bool sameActorList = world && world->actors.data() == actors.data();
@@ -5763,6 +5849,108 @@ namespace dx {
                 }
                 staticGatherLevel = levelData.level;
                 staticGatherFirstDyn = firstDyn;
+            }
+            if (parallelGather && (staticGatherActors.size() + placedDynamicGatherActors.size() + (actors.size() - firstDyn)) >= 128) {
+                static std::vector<UObject*> sCand[3], pCand[3], dCand[3];
+                static std::vector<UObject*> sDef[3], pDef[3], dDef[3];
+                const size_t sN = staticGatherActors.size();
+                const size_t pN = placedDynamicGatherActors.size();
+                const size_t dN = actors.size() - firstDyn;
+                auto runSlice = [&](int t) {
+                    sCand[t].clear(); pCand[t].clear(); dCand[t].clear();
+                    sDef[t].clear(); pDef[t].clear(); dDef[t].clear();
+                    const size_t sBegin = (sN * static_cast<size_t>(t)) / 3;
+                    const size_t sEnd = (sN * static_cast<size_t>(t + 1)) / 3;
+                    for (size_t i = sBegin; i < sEnd; ++i) {
+                        const StaticGatherEntry& e = staticGatherActors[i];
+                        if (e.zone != 0 && !(view.zoneMask & (1ull << (e.zone & 63)))) {
+                            continue;
+                        }
+                        if (!inFrustum(view, e.loc, e.radius) || !sphereReachesVisible(view, e.loc, e.radius, e.leaf)) {
+                            continue;
+                        }
+                        UObject* actor = e.actor;
+                        if (!actor || actor->destroyed) {
+                            continue;
+                        }
+                        if (!actor->data || e.hasIterator) {
+                            sDef[t].push_back(actor);
+                            continue;
+                        }
+                        if (actor::bHidden(actor) || actor::bDeleteMe(actor)) {
+                            continue;
+                        }
+                        if (actor == viewActor && !behindView) {
+                            continue;
+                        }
+                        UObject* owner = actor::Owner(actor);
+                        if (actor::bOnlyOwnerSee(actor) && (owner != viewActor || behindView)) {
+                            continue;
+                        }
+                        if (actor::bOwnerNoSee(actor) && owner == viewActor && viewActor && !behindView) {
+                            continue;
+                        }
+                        if (e.drawType == DT_Mesh) {
+                            UObject* meshObj = actor::Mesh(actor);
+                            if (meshObj && !meshObj->data && !cast<UMesh>(meshObj)) {
+                                sDef[t].push_back(actor);
+                                continue;
+                            }
+                        } else if (e.drawType == DT_Brush) {
+                            UObject* brushObj = actor::Brush(actor);
+                            if (brushObj && ((!brushObj->loaded && !brushObj->data) || !cast<UModel>(brushObj))) {
+                                sDef[t].push_back(actor);
+                                continue;
+                            }
+                        }
+#ifdef __ANDROID__
+                        if (actorOccludedBySpanTiles(actor, view, e.leaf)) {
+                            continue;
+                        }
+#endif
+                        sCand[t].push_back(actor);
+                    }
+                    const size_t pBegin = (pN * static_cast<size_t>(t)) / 3;
+                    const size_t pEnd = (pN * static_cast<size_t>(t + 1)) / 3;
+                    for (size_t i = pBegin; i < pEnd; ++i) {
+                        if (i + 3 < pEnd && placedDynamicGatherActors[i + 3] && placedDynamicGatherActors[i + 3]->data) {
+                            const uint8_t* pdata = placedDynamicGatherActors[i + 3]->data;
+                            __builtin_prefetch(pdata, 0, 1);
+                            __builtin_prefetch(pdata + offsets_actor.Location, 0, 1);
+                            __builtin_prefetch(pdata + offsets_actor.bHidden, 0, 1);
+                        }
+                        considerActorInto(placedDynamicGatherActors[i], pCand[t], pDef[t]);
+                    }
+                    const size_t dBegin = firstDyn + (dN * static_cast<size_t>(t)) / 3;
+                    const size_t dEnd = firstDyn + (dN * static_cast<size_t>(t + 1)) / 3;
+                    for (size_t i = dBegin; i < dEnd; ++i) {
+                        if (i + 3 < dEnd && actors[i + 3] && actors[i + 3]->data) {
+                            const uint8_t* pdata = actors[i + 3]->data;
+                            __builtin_prefetch(pdata, 0, 1);
+                            __builtin_prefetch(pdata + offsets_actor.Location, 0, 1);
+                            __builtin_prefetch(pdata + offsets_actor.bHidden, 0, 1);
+                        }
+                        considerActorInto(actors[i], dCand[t], dDef[t]);
+                    }
+                };
+                prewarmHelpers[0].run([&]() { runSlice(1); });
+                prewarmHelpers[1].run([&]() { runSlice(2); });
+                runSlice(0);
+                prewarmHelpers[0].wait();
+                prewarmHelpers[1].wait();
+                for (int t = 0; t < 3; ++t) {
+                    candidates.insert(candidates.end(), sCand[t].begin(), sCand[t].end());
+                    deferred.insert(deferred.end(), sDef[t].begin(), sDef[t].end());
+                }
+                for (int t = 0; t < 3; ++t) {
+                    candidates.insert(candidates.end(), pCand[t].begin(), pCand[t].end());
+                    deferred.insert(deferred.end(), pDef[t].begin(), pDef[t].end());
+                }
+                for (int t = 0; t < 3; ++t) {
+                    candidates.insert(candidates.end(), dCand[t].begin(), dCand[t].end());
+                    deferred.insert(deferred.end(), dDef[t].begin(), dDef[t].end());
+                }
+                return;
             }
             for (const StaticGatherEntry& e : staticGatherActors) {
                 if (e.zone != 0 && !(view.zoneMask & (1ull << (e.zone & 63)))) {
@@ -5929,7 +6117,10 @@ namespace dx {
                 targetSubset = -1;
             }
         }
-        if (cache.lodTarget != targetSubset) {
+        const bool lodChanged = (fastTick && !doMorph)
+            ? (cache.lodMorph || (doLod ? (!cache.lodTriangles || cache.lodVertexSubset != vertexSubset) : cache.lodTriangles))
+            : (cache.lodTarget != targetSubset);
+        if (lodChanged) {
             sameGeometry = false;
         }
         const std::vector<MeshTriangle>* triangleSource = &meshTriangles(mesh);
@@ -5970,7 +6161,7 @@ namespace dx {
                         lodAlphas[static_cast<size_t>(i)] = alpha;
                     }
                 }
-                if (cache.valid && cache.lodTriangles && cache.lodTarget == targetSubset && cache.lodVertexSubset == vertexSubset && cache.lodNonMorph == nonMorph && cache.lodMorph == doMorph) {
+                if (cache.valid && cache.lodTriangles && cache.lodVertexSubset == vertexSubset && cache.lodNonMorph == nonMorph && cache.lodMorph == doMorph && ((fastTick && !doMorph) || cache.lodTarget == targetSubset)) {
                     triangleSource = &cache.triangles;
                     reusedLodTriangles = true;
                 } else {
@@ -6105,6 +6296,74 @@ namespace dx {
                         return false;
                     }
                 }
+                return true;
+            };
+
+            struct ActiveMeshLight {
+                Vector location;
+                float radiusSquared;
+                float invRadius;
+                Vector scaledColor;
+            };
+
+            auto actorLightFromActive = [](const ActiveMeshLight* active, size_t activeCount, const Vector& point, const Vector& normal, const Vector& ambient, const Vector& eye) -> Vector {
+                if (activeCount == 0) {
+                    return { std::min(ambient.x, 1.0f), std::min(ambient.y, 1.0f), std::min(ambient.z, 1.0f) };
+                }
+                Vector lit;
+                const Vector toPoint = point - eye;
+                const float pointSquared = toPoint.sizeSquared();
+                const float specScale = pointSquared > 0.0f ? (6.0f / pointSquared) : 0.0f;
+                for (size_t i = 0; i < activeCount; i++) {
+                    const ActiveMeshLight& l = active[i];
+                    const Vector delta = l.location - point;
+                    const float distSq = delta.sizeSquared();
+                    if (distSq >= l.radiusSquared || distSq <= 0.0f) {
+                        continue;
+                    }
+                    const float invDist = 1.0f / std::sqrt(distSq);
+                    const float distance = distSq * invDist;
+                    const float dn = delta.dot(normal);
+                    const float incidence = 1.0f + dn * invDist;
+                    float g = std::max(incidence * incidence - 1.5f, 0.0f);
+                    if (specScale > 0.0f) {
+                        const Vector reflected = delta - normal * (2.0f * dn);
+                        const float specular = reflected.dot(toPoint);
+                        if (specular > 0.0f) {
+                            g += specular * specular * specScale * (invDist * invDist);
+                        }
+                    }
+                    g *= 1.0f - distance * l.invRadius;
+                    if (g > 0.0f) {
+                        lit += l.scaledColor * g;
+                    }
+                }
+                const Vector color = lit + ambient;
+                return { std::min(color.x, 1.0f), std::min(color.y, 1.0f), std::min(color.z, 1.0f) };
+            };
+
+            auto buildActiveMeshLights = [](UObject* actor, const LightState& lightState, const Vector& sphereCenter, float sphereRadius, float scaleGlow, ActiveMeshLight* out, size_t maxOut, size_t& outCount) -> bool {
+                const size_t n = lightState.actors.size();
+                if (n > maxOut) {
+                    return false;
+                }
+                size_t count = 0;
+                const float glowMult = 1.4f * scaleGlow;
+                for (size_t i = 0; i < n; i++) {
+                    if (lightState.actors[i] == actor) {
+                        continue;
+                    }
+                    const PreparedLight& p = lightState.prepared[i];
+                    if (p.radius <= 0.0f) {
+                        continue;
+                    }
+                    const float reach = p.radius + sphereRadius;
+                    if ((p.location - sphereCenter).sizeSquared() >= reach * reach) {
+                        continue;
+                    }
+                    out[count++] = { p.location, p.radiusSquared, p.invRadius, lightState.colors[i] * glowMult };
+                }
+                outCount = count;
                 return true;
             };
 
@@ -6378,7 +6637,10 @@ namespace dx {
                                 targetSubset = -1;
                             }
                         }
-                        if (cache.lodTarget != targetSubset) {
+                        const bool lodChanged = (fastTick && !doMorph)
+                            ? (cache.lodMorph || (doLod ? (!cache.lodTriangles || cache.lodVertexSubset != vertexSubset) : cache.lodTriangles))
+                            : (cache.lodTarget != targetSubset);
+                        if (lodChanged) {
                             sameGeometry = false;
                         }
                         const std::vector<MeshTriangle>* triangleSource = job.baseTriangles;
@@ -6413,7 +6675,7 @@ namespace dx {
                                         tlLodAlphas[static_cast<size_t>(i)] = alpha;
                                     }
                                 }
-                                if (cache.valid && cache.lodTriangles && cache.lodTarget == targetSubset && cache.lodVertexSubset == vertexSubset && cache.lodNonMorph == nonMorph && cache.lodMorph == doMorph) {
+                                if (cache.valid && cache.lodTriangles && cache.lodVertexSubset == vertexSubset && cache.lodNonMorph == nonMorph && cache.lodMorph == doMorph && ((fastTick && !doMorph) || cache.lodTarget == targetSubset)) {
                                     triangleSource = &cache.triangles;
                                     reusedLodTriangles = true;
                                 } else {
@@ -6438,7 +6700,11 @@ namespace dx {
                             tlWorldNormals.resize(tlPose.size());
                             for (size_t i = 0; i < tlPose.size(); i++) {
                                 tlWorld[i] = job.transform.origin + job.transform.x * tlPose[i].x + job.transform.y * tlPose[i].y + job.transform.z * tlPose[i].z;
-                                tlWorldNormals[i] = (job.transform.x * tlNormals[i].x + job.transform.y * tlNormals[i].y + job.transform.z * tlNormals[i].z).normal();
+                                if (fastPrewarm && tlNormals[i].x == 0.0f && tlNormals[i].y == 0.0f && tlNormals[i].z == 0.0f) {
+                                    tlWorldNormals[i] = {};
+                                } else {
+                                    tlWorldNormals[i] = (job.transform.x * tlNormals[i].x + job.transform.y * tlNormals[i].y + job.transform.z * tlNormals[i].z).normal();
+                                }
                             }
                             boundingSphere(tlWorld, cache.sphereCenter, cache.sphereRadius);
                             cache.valid = true;
@@ -6461,7 +6727,10 @@ namespace dx {
                             }
                             cache.groupsDirty = true;
                         }
-                        if (job.needLit && !(sameGeometry && !cache.groupsDirty && cache.cacheable && (cache.eye - view.location).sizeSquared() <= job.eyeLimit && cache.actorFlags == job.actorFlags && !cache.unlitActor && cache.scaleGlow == job.scaleGlow && cache.glowScale == job.clampedGlow && sameVector(cache.ambient, job.ambient) && sameLightsFrom(cache.lights, cache.workerLights))) {
+                        if (!(fastPrewarm && job.canEmitGroups) && job.needLit && !(sameGeometry && !cache.groupsDirty && cache.cacheable && (cache.eye - view.location).sizeSquared() <= job.eyeLimit && cache.actorFlags == job.actorFlags && !cache.unlitActor && cache.scaleGlow == job.scaleGlow && cache.glowScale == job.clampedGlow && sameVector(cache.ambient, job.ambient) && sameLightsFrom(cache.lights, cache.workerLights))) {
+                            ActiveMeshLight prelitActive[16];
+                            size_t prelitActiveCount = 0;
+                            const bool usePrelitActive = fastPrewarm && buildActiveMeshLights(actor, cache.workerLights, cache.sphereCenter, cache.sphereRadius, job.scaleGlow, prelitActive, 16, prelitActiveCount);
                             triangleSource = cache.lodTriangles ? &cache.triangles : job.baseTriangles;
                             const std::vector<Vector>& meshWorld = cache.world;
                             const std::vector<Vector>& meshNormals = cache.worldNormals;
@@ -6478,7 +6747,11 @@ namespace dx {
                                         break;
                                     }
                                     if (!cache.prelitDone[index]) {
-                                        cache.prelit[index] = actorLightFromState(actor, cache.workerLights, meshWorld[index], meshNormals[index], job.ambient, job.scaleGlow, &view.location);
+                                        if (usePrelitActive) {
+                                            cache.prelit[index] = actorLightFromActive(prelitActive, prelitActiveCount, meshWorld[index], meshNormals[index], job.ambient, view.location);
+                                        } else {
+                                            cache.prelit[index] = actorLightFromState(actor, cache.workerLights, meshWorld[index], meshNormals[index], job.ambient, job.scaleGlow, &view.location);
+                                        }
                                         cache.prelitDone[index] = 1;
                                     }
                                 }
@@ -6521,6 +6794,10 @@ namespace dx {
                             && cache.prelitScaleGlow == job.scaleGlow
                             && cache.prelit.size() == meshWorld.size()
                             && cache.prelitDone.size() == meshWorld.size();
+                        ActiveMeshLight activeLights[16];
+                        size_t activeLightCount = 0;
+                        const bool useActiveLights = fastPrewarm && job.needLit && !usePrelit
+                            && buildActiveMeshLights(actor, cache.workerLights, cache.sphereCenter, cache.sphereRadius, job.scaleGlow, activeLights, 16, activeLightCount);
                         for (const MeshTriangle& triangle : *triangleSource) {
                             uint32_t flags = triangle.polyFlags | job.actorFlags;
                             if (flags & PF_Invisible) {
@@ -6567,6 +6844,8 @@ namespace dx {
                                 if (!unlit && !(flags & PF_Modulated) && !tlLitDone[index]) {
                                     if (usePrelit && cache.prelitDone[index]) {
                                         tlLit[index] = cache.prelit[index];
+                                    } else if (useActiveLights) {
+                                        tlLit[index] = actorLightFromActive(activeLights, activeLightCount, meshWorld[index], meshNormals[index], job.ambient, view.location);
                                     } else {
                                         tlLit[index] = actorLightFromState(actor, cache.workerLights, meshWorld[index], meshNormals[index], job.ambient, job.scaleGlow, &view.location);
                                     }

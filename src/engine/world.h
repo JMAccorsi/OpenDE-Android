@@ -91,6 +91,7 @@ namespace dx {
         bool pointCheck(CheckResult& hit, const Vector& location, const Vector& extent, UObject* source, bool checkActors);
         bool lineCheck(CheckResult& hit, const Vector& start, const Vector& end, const Vector& extent, UObject* source, uint32_t flags);
         std::vector<CheckResult> multiLineCheck(const Vector& start, const Vector& end, const Vector& extent, UObject* source, uint32_t flags, uint8_t nodeFlags = 0);
+        void multiLineCheckInto(const Vector& start, const Vector& end, const Vector& extent, UObject* source, uint32_t flags, std::vector<CheckResult>& hits, uint8_t nodeFlags = 0);
         bool bspLineCheck(CheckResult& hit, const Vector& start, const Vector& end, const Vector& extent, uint8_t nodeFlags = 0);
         bool fastLineCheck(const Vector& end, const Vector& start);
         bool encroaches(UObject* actor, const Vector& location, bool touchNotify = false);
@@ -118,7 +119,10 @@ namespace dx {
         static inline bool blockDestroyRelations = false;
         static inline bool trackDestroyRelations = false;
         static inline bool skipUnreferencedScrub = false;
+        static inline bool filterImmortalRefs = false;
+        static inline bool fastDecalAndClean = false;
 #endif
+        static inline bool fastTick = false;
 
         ULevel* level = nullptr;
         UObject* levelInfo = nullptr;

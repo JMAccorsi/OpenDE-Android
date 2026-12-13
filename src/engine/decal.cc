@@ -66,6 +66,45 @@ namespace dx {
 
         void collectNodes(World& world, UModel* model, DecalPiece& piece)
         {
+            if (World::fastDecalAndClean) {
+                float minX = piece.vertices[0].x, maxX = minX;
+                float minY = piece.vertices[0].y, maxY = minY;
+                float minZ = piece.vertices[0].z, maxZ = minZ;
+                for (size_t v = 1; v < 4; ++v) {
+                    const Vector& p = piece.vertices[v];
+                    minX = std::min(minX, p.x); maxX = std::max(maxX, p.x);
+                    minY = std::min(minY, p.y); maxY = std::max(maxY, p.y);
+                    minZ = std::min(minZ, p.z); maxZ = std::max(maxZ, p.z);
+                }
+                minX -= 0.5f; minY -= 0.5f; minZ -= 0.5f;
+                maxX += 0.5f; maxY += 0.5f; maxZ += 0.5f;
+                static thread_local std::vector<Vector> polygon;
+                for (int32_t node : surfNodes(world, model, piece.surf)) {
+                    const BspNode& bspNode = model->nodes[static_cast<size_t>(node)];
+                    if (bspNode.numVertices == 0) {
+                        continue;
+                    }
+                    const Vector& p0 = nodePoint(model, bspNode, 0);
+                    float nMinX = p0.x, nMaxX = p0.x;
+                    float nMinY = p0.y, nMaxY = p0.y;
+                    float nMinZ = p0.z, nMaxZ = p0.z;
+                    for (int32_t i = 1; i < bspNode.numVertices; ++i) {
+                        const Vector& np = nodePoint(model, bspNode, i);
+                        nMinX = std::min(nMinX, np.x); nMaxX = std::max(nMaxX, np.x);
+                        nMinY = std::min(nMinY, np.y); nMaxY = std::max(nMaxY, np.y);
+                        nMinZ = std::min(nMinZ, np.z); nMaxZ = std::max(nMaxZ, np.z);
+                    }
+                    if (nMaxX < minX || nMinX > maxX || nMaxY < minY || nMinY > maxY || nMaxZ < minZ || nMinZ > maxZ) {
+                        continue;
+                    }
+                    polygon.assign(piece.vertices.begin(), piece.vertices.end());
+                    clipDecalPolygon(model, node, polygon);
+                    if (!polygon.empty()) {
+                        piece.nodes.push_back(node);
+                    }
+                }
+                return;
+            }
             for (int32_t node : surfNodes(world, model, piece.surf)) {
                 if (model->nodes[static_cast<size_t>(node)].numVertices == 0) {
                     continue;
@@ -134,8 +173,8 @@ namespace dx {
     {
         const BspNode& current = model->nodes[static_cast<size_t>(node)];
         const Vector& normal = model->vectors[static_cast<size_t>(model->surfs[static_cast<size_t>(current.surf)].vNormal)];
-        std::vector<float> distances;
-        std::vector<Vector> clipped;
+        static thread_local std::vector<float> distances;
+        static thread_local std::vector<Vector> clipped;
         for (int32_t i = 0; i < current.numVertices && !polygon.empty(); i++) {
             const Vector& from = nodePoint(model, current, i == 0 ? current.numVertices - 1 : i - 1);
             const Vector& to = nodePoint(model, current, i);

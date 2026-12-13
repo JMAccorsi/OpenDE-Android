@@ -267,6 +267,11 @@ namespace dx {
 
     int32_t UMesh::tweenFrame(Name sequence, float animFrame, MeshPoseCache& cache, int32_t requested) const
     {
+        return tweenFrameSeq(sequence, findSequence(sequence), animFrame, cache, requested);
+    }
+
+    int32_t UMesh::tweenFrameSeq(Name sequence, const AnimSequence* found, float animFrame, MeshPoseCache& cache, int32_t requested) const
+    {
         size_t count = static_cast<size_t>(std::max(frameVerts, 0));
         int32_t vertexNum = std::min(requested, static_cast<int32_t>(count));
         bool lod = cast<const ULodMesh>(this) != nullptr;
@@ -279,7 +284,6 @@ namespace dx {
             cache.lodVerts = 0;
             cache.verts.assign(count, Vector {});
         }
-        const AnimSequence* found = findSequence(sequence);
         if (animFrame >= 0 || !wasCached) {
             interpolatedFrame(*this, found, animFrame, cache.verts);
             cache.lodVerts = vertexNum;
@@ -329,12 +333,15 @@ namespace dx {
     int32_t UMesh::animatedPose(const MeshAnimState& state, MeshPoseCaches& caches, std::vector<Vector>& positions, int32_t requested) const
     {
         int32_t vertexNum = tweenFrame(state.sequence, state.frame, caches.main, requested);
+        const AnimSequence* blendSeqs[4] = {};
         bool hasBlend = false;
         for (int slot = 0; slot < 4; slot++) {
             Name blend = state.blendSequences[slot];
-            if (!blend.none() && findSequence(blend)) {
-                hasBlend = true;
-                break;
+            if (!blend.none()) {
+                blendSeqs[slot] = findSequence(blend);
+                if (blendSeqs[slot]) {
+                    hasBlend = true;
+                }
             }
         }
         if (!hasBlend || verts.size() < caches.main.verts.size()) {
@@ -345,11 +352,11 @@ namespace dx {
         raw.assign(caches.main.verts.begin(), caches.main.verts.end());
         for (int slot = 0; slot < 4; slot++) {
             Name blend = state.blendSequences[slot];
-            if (blend.none() || !findSequence(blend) || verts.size() < raw.size()) {
+            if (!blendSeqs[slot] || verts.size() < raw.size()) {
                 continue;
             }
             MeshPoseCache& cache = caches.blends[slot];
-            tweenFrame(blend, state.blendFrames[slot], cache, static_cast<int32_t>(raw.size()));
+            tweenFrameSeq(blend, blendSeqs[slot], state.blendFrames[slot], cache, static_cast<int32_t>(raw.size()));
             for (size_t i = 0; i < raw.size(); i++) {
                 raw[i] += cache.verts[i] - verts[i];
             }

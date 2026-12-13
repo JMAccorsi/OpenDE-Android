@@ -87,15 +87,45 @@ namespace dx {
             return result;
         }
 
-        std::unordered_map<UClass*, std::vector<size_t>>& referenceOffsets()
+        bool isImmortalRefProperty(const UProperty* property)
         {
-            static std::unordered_map<UClass*, std::vector<size_t>> table;
-            return table;
+            if (property->metaClass != nullptr) {
+                return true;
+            }
+            if (!property->objectClass) {
+                return false;
+            }
+            static UClass* immortal[9] = {};
+            static bool resolved = false;
+            if (!resolved) {
+                immortal[0] = objects::findClass("Core.Class");
+                immortal[1] = objects::findClass("Engine.Texture");
+                immortal[2] = objects::findClass("Engine.Sound");
+                immortal[3] = objects::findClass("Engine.Mesh");
+                immortal[4] = objects::findClass("Engine.Model");
+                immortal[5] = objects::findClass("Engine.Font");
+                immortal[6] = objects::findClass("Engine.Music");
+                immortal[7] = objects::findClass("Engine.Palette");
+                immortal[8] = objects::findClass("Engine.Level");
+                resolved = true;
+            }
+            for (UClass* cls : immortal) {
+                if (cls && property->objectClass->isChildOf(cls)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
-        const std::vector<size_t>& objectReferences(UClass* cls)
+        std::unordered_map<UClass*, std::vector<size_t>>& referenceOffsets(bool filterImmortal)
         {
-            auto& table = referenceOffsets();
+            static std::unordered_map<UClass*, std::vector<size_t>> table[2];
+            return table[filterImmortal ? 1 : 0];
+        }
+
+        const std::vector<size_t>& objectReferences(UClass* cls, bool filterImmortal = false)
+        {
+            auto& table = referenceOffsets(filterImmortal);
             auto it = table.find(cls);
             if (it != table.end()) {
                 return it->second;
@@ -106,6 +136,9 @@ namespace dx {
                     continue;
                 }
                 if (property->name == Name("Outer") || property->name == Name("Class")) {
+                    continue;
+                }
+                if (filterImmortal && isImmortalRefProperty(property)) {
                     continue;
                 }
                 for (int32_t i = 0; i < property->arrayDim; i++) {
@@ -122,16 +155,17 @@ namespace dx {
             std::vector<size_t> triples;
         };
 
-        const ScrubLayout& scrubLayout(UClass* cls, bool shortRuns)
+        const ScrubLayout& scrubLayout(UClass* cls, bool shortRuns, bool filterImmortal)
         {
-            if (const auto* cached = static_cast<const ScrubLayout*>(cls->scrubLayoutCache[shortRuns])) {
+            const size_t cacheIdx = (shortRuns ? 1u : 0u) | (filterImmortal ? 2u : 0u);
+            if (const auto* cached = static_cast<const ScrubLayout*>(cls->scrubLayoutCache[cacheIdx])) {
                 return *cached;
             }
             // Options may change after a class has already been visited.
-            static std::unordered_map<UClass*, ScrubLayout> layouts[2];
-            auto [entry, inserted] = layouts[shortRuns].try_emplace(cls);
+            static std::unordered_map<UClass*, ScrubLayout> layouts[4];
+            auto [entry, inserted] = layouts[cacheIdx].try_emplace(cls);
             if (inserted) {
-                auto offsets = objectReferences(cls);
+                auto offsets = objectReferences(cls, filterImmortal);
                 std::sort(offsets.begin(), offsets.end());
                 for (size_t i = 0; i < offsets.size();) {
                     const size_t offset = offsets[i];
@@ -152,7 +186,7 @@ namespace dx {
                     i += count;
                 }
             }
-            cls->scrubLayoutCache[shortRuns] = &entry->second;
+            cls->scrubLayoutCache[cacheIdx] = &entry->second;
             return entry->second;
         }
 
@@ -288,7 +322,9 @@ namespace dx {
         actor::Owner(a) = newOwner;
         if (newOwner) {
             newOwner->destroyRelationMask |= 1;
-            newOwner->everReferenced = true;
+            if (!World::fastDecalAndClean) {
+                newOwner->everReferenced = true;
+            }
             vm::Call(newOwner, Name("GainedChild")).obj(a).run();
         }
     }
@@ -369,10 +405,14 @@ namespace dx {
             }
             if (available >= 0) {
                 actor::Touching(a, available) = other;
-                a->everReferenced = true;
+                if (!World::fastDecalAndClean) {
+                    a->everReferenced = true;
+                }
                 if (other) {
                     other->destroyRelationMask |= 2;
-                    other->everReferenced = true;
+                    if (!World::fastDecalAndClean) {
+                        other->everReferenced = true;
+                    }
                 }
                 vm::Call(a, Name("Touch")).obj(other).run();
                 if (actor::Touching(a, available) != other) {
@@ -1313,7 +1353,7 @@ namespace dx {
         UEventManager* manager = levelInfo ? cast<UEventManager>(levelinfo::EventManager(levelInfo)) : nullptr;
         bool needsScrub = !skipUnreferencedScrub;
         for (UObject* a : destroyedActors) {
-            if (a && (a->everReferenced || a->destroyRelationMask != 0)) {
+            if (a && (a->everReferenced || (!fastDecalAndClean && a->destroyRelationMask != 0))) {
                 needsScrub = true;
             }
             if (manager) {
@@ -1330,6 +1370,7 @@ namespace dx {
             jobs[0].clear();
             jobs[1].clear();
             const bool shortRuns = shortScrub;
+            const bool filterImmortal = filterImmortalRefs;
             const bool parallel = parallelScrub && quadScrub && runScrubPair && actors.size() >= 256;
             if (parallel) {
                 for (auto& batch : jobs) {
@@ -1348,7 +1389,10 @@ namespace dx {
                     return true;
                 }
                 if (quadScrub) {
-                    const auto& layout = scrubLayout(object->cls, shortRuns);
+                    const auto& layout = scrubLayout(object->cls, shortRuns, filterImmortal);
+                    if (layout.quads.empty() && layout.singles.empty() && (!shortRuns || (layout.pairs.empty() && layout.triples.empty()))) {
+                        return true;
+                    }
                     if (parallel) {
                         // Duplicate visits to the same object always go to the same thread.
                         // Resolve the lazy class layouts here, before launching either scan.
@@ -1358,7 +1402,7 @@ namespace dx {
                     }
                     return true;
                 }
-                for (size_t offset : objectReferences(object->cls)) {
+                for (size_t offset : objectReferences(object->cls, filterImmortal)) {
                     UObject*& reference = *reinterpret_cast<UObject**>(object->data + offset);
                     if (reference && reference->destroyed) {
                         reference = nullptr;

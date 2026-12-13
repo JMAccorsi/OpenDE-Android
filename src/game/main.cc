@@ -2473,6 +2473,19 @@ namespace {
                     renderer->setMoverMirrorSpans(value != 0);
                 } else if (std::strcmp(key, "fastscripts") == 0) {
                     dx::vm::setOptionalScriptOverridesEnabled(value != 0);
+                } else if (std::strcmp(key, "filterimmortalrefs") == 0) {
+                    dx::World::filterImmortalRefs = value != 0;
+                } else if (std::strcmp(key, "fastdecalandclean") == 0) {
+                    dx::World::fastDecalAndClean = value != 0;
+                } else if (std::strcmp(key, "parallelgather") == 0) {
+                    renderer->setParallelGather(value != 0);
+                } else if (std::strcmp(key, "fastcull") == 0) {
+                    renderer->setFastCull(value != 0);
+                } else if (std::strcmp(key, "fastprewarm") == 0) {
+                    renderer->setFastPrewarm(value != 0);
+                } else if (std::strcmp(key, "fasttick") == 0) {
+                    dx::World::fastTick = value != 0;
+                    renderer->setFastTick(value != 0);
                 } else if (std::strcmp(key, "skyactorworker") == 0) {
                     renderer->setParallelSkyActors(value != 0);
                 } else if (std::strcmp(key, "skylightscan") == 0) {
@@ -2769,6 +2782,7 @@ namespace {
             s.cleanup = world->profCleanupMs;
             s.ext = lastExtMs;
             s.proc = lastProcWaitMs;
+            s.pg = st.prewarmGatherMs;
             s.p1 = st.prewarmP1Ms;
             s.p2 = st.prewarmP2Ms;
             s.p3 = st.prewarmP3Ms;
@@ -2822,7 +2836,7 @@ namespace {
                 sum.hud += b.hud;
                 sum.sync += b.sync; sum.actor += b.actor; sum.ai += b.ai;
                 sum.cleanup += b.cleanup; sum.ext += b.ext; sum.proc += b.proc;
-                sum.p1 += b.p1; sum.p2 += b.p2; sum.p3 += b.p3;
+                sum.pg += b.pg; sum.p1 += b.p1; sum.p2 += b.p2; sum.p3 += b.p3;
                 sum.actorVm += b.actorVm; sum.playerVm += b.playerVm; sum.physics += b.physics;
                 sum.basedBuilds += b.basedBuilds; sum.basedReuses += b.basedReuses;
                 sum.lgt += b.lgt; sum.occ += b.occ; sum.sky += b.sky; sum.bsp += b.bsp;
@@ -2864,8 +2878,8 @@ namespace {
                 sum.moverMirrors * inv, sum.actVisibility * inv, sum.actMeshEmit * inv, sum.actBrushEmit * inv,
                 sum.basedBuilds * inv, sum.basedReuses * inv);
             const int detailLen = std::snprintf(line + length, (length >= 0 && static_cast<size_t>(length) < sizeof(line)) ? (sizeof(line) - static_cast<size_t>(length)) : 0,
-                " tickDetail[cleanup=%.2f ext=%.2f proc=%.2f] prewarm[p1=%.2f p2=%.2f p3=%.2f]",
-                sum.cleanup * inv, sum.ext * inv, sum.proc * inv, sum.p1 * inv, sum.p2 * inv, sum.p3 * inv);
+                " tickDetail[cleanup=%.2f ext=%.2f proc=%.2f] prewarm[g=%.2f p1=%.2f p2=%.2f p3=%.2f]",
+                sum.cleanup * inv, sum.ext * inv, sum.proc * inv, sum.pg * inv, sum.p1 * inv, sum.p2 * inv, sum.p3 * inv);
             const int totalLen = length + std::max(0, detailLen);
             if (world->profDetail && totalLen >= 0 && static_cast<size_t>(totalLen) < sizeof(line)) {
                 std::snprintf(line + totalLen, sizeof(line) - static_cast<size_t>(totalLen),
@@ -3154,7 +3168,7 @@ namespace {
             float frame, tick, render, swap, sync, actor, ai, lgt, occ, sky, bsp, act, actC, actE, actF, ssao, fxaa;
             float hud;
             float actorVm, playerVm, physics;
-            float cleanup, ext, proc, p1, p2, p3;
+            float cleanup, ext, proc, pg, p1, p2, p3;
             int basedBuilds, basedReuses;
             float actVisibility, actMeshEmit, actBrushEmit;
             float brushFlush, decalFlush;

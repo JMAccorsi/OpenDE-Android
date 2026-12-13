@@ -335,7 +335,7 @@ namespace dx {
         UFunction* classTickFunc = nullptr;
         std::vector<UClass*> nativeChain;
         size_t defaultsOffset = 0;
-        mutable const void* scrubLayoutCache[2] = { nullptr, nullptr };
+        mutable const void* scrubLayoutCache[4] = { nullptr, nullptr, nullptr, nullptr };
     };
 
     inline bool UObject::hasClassBit(uint32_t bit) const

@@ -89,6 +89,7 @@ namespace dx {
         void framePose(const AnimSequence* sequence, float animFrame, std::vector<Vector>& positions) const;
         void framePose(Name sequence, float animFrame, std::vector<Vector>& positions) const;
         int32_t tweenFrame(Name sequence, float animFrame, MeshPoseCache& cache, int32_t requested) const;
+        int32_t tweenFrameSeq(Name sequence, const AnimSequence* found, float animFrame, MeshPoseCache& cache, int32_t requested) const;
         int32_t animatedPose(const MeshAnimState& state, MeshPoseCaches& caches, std::vector<Vector>& positions, int32_t requested) const;
 
         std::vector<Vector> verts;

@@ -794,9 +794,9 @@ namespace dx {
         return true;
     }
 
-    std::vector<CheckResult> World::multiLineCheck(const Vector& start, const Vector& end, const Vector& extent, UObject* source, uint32_t flags, uint8_t nodeFlags)
+    void World::multiLineCheckInto(const Vector& start, const Vector& end, const Vector& extent, UObject* source, uint32_t flags, std::vector<CheckResult>& hits, uint8_t nodeFlags)
     {
-        std::vector<CheckResult> hits;
+        hits.clear();
         Vector actorEnd = end;
         float dilation = 1.0f;
         bool onlyMovers = false;
@@ -815,11 +815,12 @@ namespace dx {
         if (flags & (TRACE_Pawns | TRACE_Movers | TRACE_Others | TRACE_OnlyProjActor | TRACE_Blocking)) {
             Vector boxMin { std::min(start.x, actorEnd.x) - extent.x, std::min(start.y, actorEnd.y) - extent.y, std::min(start.z, actorEnd.z) - extent.z };
             Vector boxMax { std::max(start.x, actorEnd.x) + extent.x, std::max(start.y, actorEnd.y) + extent.y, std::max(start.z, actorEnd.z) + extent.z };
+            const bool moversOnly = World::fastTick && (onlyMovers || ((flags & (TRACE_Pawns | TRACE_Others | TRACE_OnlyProjActor | TRACE_Blocking)) == 0));
             for (UObject* other : collisionHash.query(boxMin, boxMax)) {
                 if (!other || other->destroyed || !actor::bCollideActors(other)) {
                     continue;
                 }
-                if (onlyMovers && !isMover(other)) {
+                if (moversOnly ? !isMover(other) : (onlyMovers && !isMover(other))) {
                     continue;
                 }
                 bool brush = isBrush(other);
@@ -862,6 +863,12 @@ namespace dx {
         std::stable_sort(hits.begin(), hits.end(), [](const CheckResult& a, const CheckResult& b) {
             return a.time < b.time;
         });
+    }
+
+    std::vector<CheckResult> World::multiLineCheck(const Vector& start, const Vector& end, const Vector& extent, UObject* source, uint32_t flags, uint8_t nodeFlags)
+    {
+        std::vector<CheckResult> hits;
+        multiLineCheckInto(start, end, extent, source, flags, hits, nodeFlags);
         return hits;
     }
 
@@ -892,11 +899,12 @@ namespace dx {
         if (flags & (TRACE_Pawns | TRACE_Movers | TRACE_Others | TRACE_OnlyProjActor | TRACE_Blocking)) {
             Vector boxMin { std::min(start.x, actorEnd.x) - extent.x, std::min(start.y, actorEnd.y) - extent.y, std::min(start.z, actorEnd.z) - extent.z };
             Vector boxMax { std::max(start.x, actorEnd.x) + extent.x, std::max(start.y, actorEnd.y) + extent.y, std::max(start.z, actorEnd.z) + extent.z };
+            const bool moversOnly = World::fastTick && (onlyMovers || ((flags & (TRACE_Pawns | TRACE_Others | TRACE_OnlyProjActor | TRACE_Blocking)) == 0));
             for (UObject* other : collisionHash.query(boxMin, boxMax)) {
                 if (!other || other->destroyed || !actor::bCollideActors(other)) {
                     continue;
                 }
-                if (onlyMovers && !isMover(other)) {
+                if (moversOnly ? !isMover(other) : (onlyMovers && !isMover(other))) {
                     continue;
                 }
                 bool brush = isBrush(other);
@@ -1030,11 +1038,20 @@ namespace dx {
         if (!actor::bCollideActors(a) && !actor::bBlockActors(a) && !actor::bBlockPlayers(a) && !isMovingBrush(a)) {
             return false;
         }
-        std::vector<UObject*> encroached;
+        const bool nonBlockingNonMover = World::fastTick && !touchNotify && !isMovingBrush(a) && !actor::bBlockActors(a) && !actor::bBlockPlayers(a);
+        if (nonBlockingNonMover && !actor::bCollideWorld(a)) {
+            return false;
+        }
+        UObject* smallEnc[32];
+        size_t encCount = 0;
+        std::vector<UObject*> overflowEnc;
         Vector extent = cylinderExtent(a);
         const std::vector<UObject*>& candidates = isMovingBrush(a) ? actors : collisionHash.query(location - extent, location + extent);
         for (UObject* other : candidates) {
             if (!other || other == a || other->destroyed || other == levelInfo || !actor::bCollideActors(other)) {
+                continue;
+            }
+            if (nonBlockingNonMover && !isBrush(other)) {
                 continue;
             }
             bool overlap = false;
@@ -1055,10 +1072,20 @@ namespace dx {
                 overlap = d.x * d.x + d.y * d.y < radius * radius && std::abs(d.z) < height;
             }
             if (overlap) {
-                encroached.push_back(other);
+                if (!overflowEnc.empty()) {
+                    overflowEnc.push_back(other);
+                } else if (encCount < 32) {
+                    smallEnc[encCount++] = other;
+                } else {
+                    overflowEnc.assign(smallEnc, smallEnc + 32);
+                    overflowEnc.push_back(other);
+                }
             }
         }
-        for (UObject* other : encroached) {
+        const size_t totalEnc = overflowEnc.empty() ? encCount : overflowEnc.size();
+        UObject* const* encData = overflowEnc.empty() ? smallEnc : overflowEnc.data();
+        for (size_t i = 0; i < totalEnc; i++) {
+            UObject* other = encData[i];
             if (!isBlockedBy(a, other)) {
                 continue;
             }
@@ -1095,7 +1122,8 @@ namespace dx {
                 }
             }
         }
-        for (UObject* other : encroached) {
+        for (size_t i = 0; i < totalEnc; i++) {
+            UObject* other = encData[i];
             if (isBlockedBy(a, other)) {
                 vm::Call(other, Name("EncroachedBy")).obj(a).run();
             } else if (touchNotify) {
@@ -1161,7 +1189,23 @@ namespace dx {
         const float testAdjust = 2.0f;
         Vector testDelta = delta + deltaDir * testAdjust;
         bool maybeTouched = false;
-        std::vector<CheckResult> hits;
+        struct MoveDepthGuard {
+            int& depth;
+            bool active;
+            ~MoveDepthGuard()
+            {
+                if (active) {
+                    depth--;
+                }
+            }
+        };
+        static thread_local std::vector<CheckResult> moveHitsPool[8];
+        static thread_local int moveDepth = 0;
+        const bool usePool = World::fastTick && moveDepth < 8;
+        MoveDepthGuard depthGuard { moveDepth, usePool };
+        std::vector<CheckResult> localHits;
+        std::vector<CheckResult>& hits = usePool ? moveHitsPool[moveDepth++] : localHits;
+        hits.clear();
         Vector location = actor::Location(a);
         if ((actor::bCollideActors(a) || actor::bCollideWorld(a)) && !movingBrush && deltaSize > 0) {
             uint32_t flags = 0;
@@ -1171,7 +1215,11 @@ namespace dx {
             if (actor::bCollideWorld(a)) {
                 flags |= TRACE_Level | TRACE_LevelGeometry | TRACE_Movers;
             }
-            hits = multiLineCheck(location, location + testDelta, cylinderExtent(a), nullptr, flags);
+            if (World::fastTick) {
+                multiLineCheckInto(location, location + testDelta, cylinderExtent(a), nullptr, flags, hits);
+            } else {
+                hits = multiLineCheck(location, location + testDelta, cylinderExtent(a), nullptr, flags);
+            }
             hits.erase(std::remove_if(hits.begin(), hits.end(), [a](const CheckResult& candidate) {
                 return candidate.actor == a;
             }),

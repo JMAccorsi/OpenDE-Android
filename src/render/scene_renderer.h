@@ -63,6 +63,7 @@ namespace dx {
         float actDecalFlushMs = 0;
         BatchFlushStats actMeshFlush;
         float actWaitMs = 0;
+        float prewarmGatherMs = 0;
         float prewarmP1Ms = 0;
         float prewarmP2Ms = 0;
         float prewarmP3Ms = 0;
@@ -136,6 +137,10 @@ namespace dx {
         void setMirrorParallelPrewarm(bool enabled) { mirrorParallelPrewarm = enabled; }
         void setParallelMeshEmit(bool enabled) { parallelMeshEmit = enabled; }
         void setMoverMirrorSpans(bool enabled) { moverMirrorSpans = enabled; }
+        void setParallelGather(bool enabled) { parallelGather = enabled; }
+        void setFastCull(bool enabled) { fastCull = enabled; }
+        void setFastPrewarm(bool enabled) { fastPrewarm = enabled; }
+        void setFastTick(bool enabled) { fastTick = enabled; }
         void setParallelSkyActors(bool enabled) { parallelSkyActors = enabled; }
         void setSkyActorsWithLights(bool enabled) { skyActorsWithLights = enabled; }
         void setLightScanPrefetch(bool enabled) { lightScanPrefetch = enabled; }
@@ -292,6 +297,10 @@ namespace dx {
             std::vector<uint32_t> surfStamp;
             std::vector<uint32_t> leafStamp;
             std::vector<uint32_t> cullStamp;
+            std::vector<int32_t> nodeParent;
+            std::vector<int32_t> leafParentStart;
+            std::vector<int32_t> leafParents;
+            std::vector<uint32_t> visSubtreeStamp;
             std::vector<int32_t> cullOrder;
             std::vector<std::vector<std::array<int32_t, 3>>> batchRanges;
             UObject* levelInfo = nullptr;
@@ -755,6 +764,10 @@ namespace dx {
         bool mirrorParallelPrewarm = false;
         bool parallelMeshEmit = false;
         bool moverMirrorSpans = false;
+        bool parallelGather = false;
+        bool fastCull = false;
+        bool fastPrewarm = false;
+        bool fastTick = false;
 #ifdef __ANDROID__
         bool parallelSkyActors = true;
         bool skyActorsWithLights = true;
