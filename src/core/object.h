@@ -111,10 +111,13 @@ namespace dx {
         int32_t exportRef = 0;
         int32_t collisionSlot = -1;
         int32_t renderLightSlot = -1;
+        int32_t worldActorSlot = -1;
         bool loaded = true;
         bool destroyed = false;
         bool singular = false;
+        uint8_t destroyRelationMask = 0;
         uint16_t typeBits = 0;
+        bool everReferenced = false;
         std::unique_ptr<StateFrame> stateFrame;
     };
 
@@ -332,6 +335,7 @@ namespace dx {
         UFunction* classTickFunc = nullptr;
         std::vector<UClass*> nativeChain;
         size_t defaultsOffset = 0;
+        mutable const void* scrubLayoutCache[2] = { nullptr, nullptr };
     };
 
     inline bool UObject::hasClassBit(uint32_t bit) const
@@ -377,6 +381,7 @@ namespace dx {
         void clear(uint8_t* memory) const;
 
         PropType type;
+        bool isDestroyRelation = false;
         int32_t arrayDim = 1;
         uint32_t propertyFlags = 0;
         Name category;

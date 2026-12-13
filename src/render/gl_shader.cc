@@ -11,6 +11,7 @@
 
 #ifdef __ANDROID__
 #include <SDL3/SDL_log.h>
+#include <numeric>
 #endif
 
 namespace dx {
@@ -31,6 +32,10 @@ uniform vec3 uForward;
 uniform vec4 uClipPlanes[8];
 uniform int uClipCount;
 uniform float uDetailDistance;
+#ifdef ACTOR_MULTI
+uniform ivec3 uTextureStarts;
+flat out int vTextureSlot;
+#endif
 #ifdef CLIP_PLANES
 #ifdef HARDWARE_CLIP
 #ifndef ES_IMPLICIT_CLIP
@@ -55,6 +60,9 @@ void main()
     vNormal = aNormal;
     vUV = aUV * uScale + uPan;
     vLightUV = aLightUV;
+#ifdef ACTOR_MULTI
+    vTextureSlot = int(gl_VertexID >= uTextureStarts.x) + int(gl_VertexID >= uTextureStarts.y) + int(gl_VertexID >= uTextureStarts.z);
+#endif
     vColor = aColor;
     if ((uFlags & 32) != 0)
     {
@@ -99,12 +107,36 @@ in vec4 vClip1;
 #endif
 uniform sampler2D uTexture;
 uniform sampler2D uLightmap;
+#ifdef ACTOR_MULTI
+flat in int vTextureSlot;
+#endif
+#if defined(CANVAS_MULTI) || defined(ACTOR_MULTI)
+uniform sampler2D uCanvas1;
+uniform sampler2D uCanvas2;
+uniform sampler2D uCanvas3;
+#endif
+#ifdef LIT_LIGHTMAP
+const int uFlags = 19;
+#elif defined(BAKED_LIGHTMAP)
+const int uFlags = 3;
+#else
 uniform int uFlags;
+#endif
 uniform vec4 uTint;
 uniform int uLightCount;
+#ifdef GROUPED_LIGHT_UPLOAD
+uniform vec4 uLightData[96];
+#define LIGHT_POSITION(i) uLightData[i]
+#define LIGHT_COLOR(i) uLightData[uLightCount + (i)]
+#define LIGHT_DIRECTION(i) uLightData[2 * uLightCount + (i)]
+#else
 uniform vec4 uLightPosition[32];
 uniform vec4 uLightColor[32];
 uniform vec4 uLightDirection[32];
+#define LIGHT_POSITION(i) uLightPosition[i]
+#define LIGHT_COLOR(i) uLightColor[i]
+#define LIGHT_DIRECTION(i) uLightDirection[i]
+#endif
 uniform float uOcclusion;
 uniform float uGamma;
 layout(location = 0) out vec4 fragColor;
@@ -142,8 +174,8 @@ mediump vec3 dynamicLight()
     vec3 normal = normalize(vNormal);
     for (int i = 0; i < uLightCount; i++)
     {
-        vec3 delta = uLightPosition[i].xyz - vWorld;
-        float radius = uLightPosition[i].w;
+        vec3 delta = LIGHT_POSITION(i).xyz - vWorld;
+        float radius = LIGHT_POSITION(i).w;
         float index = floor(dot(delta, delta) * 4093.0 / (radius * radius) + 0.5);
         if (index >= 4096.0)
         {
@@ -153,17 +185,17 @@ mediump vec3 dynamicLight()
         mediump float falloff = 1.0 + 2.0 * v * v * v - 3.0 * v * v;
         vec3 direction = normalize(delta);
         mediump float attenuation = falloff * abs(dot(direction, normal));
-        if (uLightDirection[i].w < 1.0)
+        if (LIGHT_DIRECTION(i).w < 1.0)
         {
-            float cosine = dot(direction, uLightDirection[i].xyz);
-            if (cosine <= uLightDirection[i].w)
+            float cosine = dot(direction, LIGHT_DIRECTION(i).xyz);
+            if (cosine <= LIGHT_DIRECTION(i).w)
             {
                 continue;
             }
-            mediump float spot = (cosine - uLightDirection[i].w) / (1.0 - uLightDirection[i].w);
+            mediump float spot = (cosine - LIGHT_DIRECTION(i).w) / (1.0 - LIGHT_DIRECTION(i).w);
             attenuation *= spot * spot;
         }
-        mediump vec3 lightRgb = uLightColor[i].rgb;
+        mediump vec3 lightRgb = LIGHT_COLOR(i).rgb;
         total += lightRgb * attenuation;
     }
     return total;
@@ -199,7 +231,22 @@ void main()
     mediump vec4 texel = vec4(1.0);
     if ((uFlags & 1) != 0)
     {
+#ifdef ACTOR_MULTI
+        // Keep the original implicit mip selection on Mali, outside divergent control flow.
+        mediump vec4 t0 = texture(uTexture, vUV);
+        mediump vec4 t1 = texture(uCanvas1, vUV);
+        mediump vec4 t2 = texture(uCanvas2, vUV);
+        mediump vec4 t3 = texture(uCanvas3, vUV);
+        texel = vTextureSlot == 0 ? t0 : vTextureSlot == 1 ? t1 : vTextureSlot == 2 ? t2 : t3;
+#elif defined(CANVAS_MULTI)
+        // Every texture in this pass uses the non-mipmapped nearest sampler.
+        if (vLightUV.x < 0.5) texel = textureLod(uTexture, vUV, 0.0);
+        else if (vLightUV.x < 1.5) texel = textureLod(uCanvas1, vUV, 0.0);
+        else if (vLightUV.x < 2.5) texel = textureLod(uCanvas2, vUV, 0.0);
+        else texel = textureLod(uCanvas3, vUV, 0.0);
+#else
         texel = texture(uTexture, vUV);
+#endif
         color *= texel;
     }
 #ifdef ALPHA_TEST
@@ -209,10 +256,12 @@ void main()
     }
 #endif
     mediump vec3 dynamic = vec3(0.0);
+#ifndef NO_DYNAMIC_LIGHTS
     if ((uFlags & 16) != 0)
     {
         dynamic = dynamicLight();
     }
+#endif
     if ((uFlags & 2) != 0)
     {
         color.rgb *= min(lightmap() + dynamic, vec3(254.0 / 255.0)) * 2.0;
@@ -532,12 +581,9 @@ void main()
             }
             return program;
         }
-    }
 
-    UberShader::UberShader()
-    {
-        static_assert(GL_TRIANGLES == 0x0004);
-        auto buildProgram = [&](int32_t index, bool useHwClip, bool mrtOcclusion) -> GLuint {
+        GLuint buildProgram(int32_t index, bool useHwClip, bool mrtOcclusion, const char* variant = "", const char* vertexVariant = "")
+        {
             std::string vertexPrefix = "#version 330 core\n";
             std::string fragmentPrefix = "#version 330 core\n";
             const char* esVersion = "#version 300 es\n";
@@ -563,6 +609,8 @@ void main()
             if (mrtOcclusion) {
                 fragmentPrefix += "#define MRT_OCCLUSION\n";
             }
+            fragmentPrefix += variant;
+            vertexPrefix += vertexVariant;
             GLuint vertex = compile(GL_VERTEX_SHADER, vertexSource, vertexPrefix.c_str(), esVersion);
             GLuint fragment = 0;
             try {
@@ -589,8 +637,13 @@ void main()
                 throw std::runtime_error(std::string("shader link failed: ") + log);
             }
             return program;
-        };
+        }
+    }
 
+    UberShader::UberShader()
+    {
+        static_assert(GL_TRIANGLES == 0x0004);
+        static_assert(MaxDynamicLights == 32);
         programs[0] = buildProgram(0, false, false);
         programs[1] = buildProgram(1, false, false);
 #if defined(__EMSCRIPTEN__)
@@ -636,32 +689,41 @@ void main()
         programs[9] = buildProgram(3, hardwareClip, true);
         programs[10] = buildProgram(4, false, true);
         programs[11] = buildProgram(5, false, true);
+#ifdef __ANDROID__
+        try {
+            programs[CanvasProgram] = buildProgram(0, false, false, "#define CANVAS_MULTI\n");
+        } catch (const std::exception& err) {
+            SDL_Log("OpenDE: multi-texture canvas unavailable: %s", err.what());
+        }
+        try {
+            programs[StaticLightProgram] = buildProgram(0, false, false, "#define NO_DYNAMIC_LIGHTS\n");
+            programs[StaticLightProgram + 1] = buildProgram(1, false, false, "#define NO_DYNAMIC_LIGHTS\n");
+        } catch (const std::exception& err) {
+            SDL_Log("OpenDE: static lighting shader unavailable: %s", err.what());
+        }
+        static_assert((SHADER_Textured | SHADER_Lightmap | SHADER_Dynamic) == 19);
+        try {
+            programs[LitLightmapProgram] = buildProgram(0, false, false, "#define LIT_LIGHTMAP\n");
+        } catch (const std::exception& err) {
+            SDL_Log("OpenDE: lit lightmap shader unavailable: %s", err.what());
+        }
+        static_assert((SHADER_Textured | SHADER_Lightmap) == 3);
+        try {
+            programs[BakedLightmapProgram] = buildProgram(0, false, false, "#define BAKED_LIGHTMAP\n#define NO_DYNAMIC_LIGHTS\n");
+        } catch (const std::exception& err) {
+            SDL_Log("OpenDE: baked lightmap shader unavailable: %s", err.what());
+        }
+        try {
+            programs[ClipStaticLightProgram] = buildProgram(2, tryHwClip, false, "#define NO_DYNAMIC_LIGHTS\n");
+            programs[ClipLitLightmapProgram] = buildProgram(2, tryHwClip, false, "#define LIT_LIGHTMAP\n");
+            programs[ClipBakedLightmapProgram] = buildProgram(2, tryHwClip, false, "#define BAKED_LIGHTMAP\n#define NO_DYNAMIC_LIGHTS\n");
+        } catch (const std::exception& err) {
+            SDL_Log("OpenDE: clip mirror fast shaders unavailable: %s", err.what());
+        }
+#endif
 
-        for (int32_t index = 0; index < ProgramCount; index++) {
-            GLuint program = programs[index];
-            Locations& location = locations[index];
-            location.viewProj = glGetUniformLocation(program, "uViewProj");
-            location.flags = glGetUniformLocation(program, "uFlags");
-            location.pan = glGetUniformLocation(program, "uPan");
-            location.scale = glGetUniformLocation(program, "uScale");
-            location.tint = glGetUniformLocation(program, "uTint");
-            location.lightCount = glGetUniformLocation(program, "uLightCount");
-            location.lightPosition = glGetUniformLocation(program, "uLightPosition");
-            location.lightColor = glGetUniformLocation(program, "uLightColor");
-            location.lightDirection = glGetUniformLocation(program, "uLightDirection");
-            location.eye = glGetUniformLocation(program, "uEye");
-            location.forward = glGetUniformLocation(program, "uForward");
-            location.clipPlanes = glGetUniformLocation(program, "uClipPlanes");
-            location.clipCount = glGetUniformLocation(program, "uClipCount");
-            location.occlusion = glGetUniformLocation(program, "uOcclusion");
-            location.gamma = glGetUniformLocation(program, "uGamma");
-            glUseProgram(program);
-            glUniform1i(glGetUniformLocation(program, "uTexture"), 0);
-            glUniform1i(glGetUniformLocation(program, "uLightmap"), 1);
-            glUniform1f(glGetUniformLocation(program, "uDetailDistance"), 380.0f);
-            glUniform1f(location.gamma, 1.0f);
-            current = index;
-            sendState();
+        for (int32_t index = 0; index < initializedPrograms; index++) {
+            if (programs[index]) initializeProgram(index);
         }
         current = 0;
         glUseProgram(programs[0]);
@@ -676,8 +738,52 @@ void main()
         }
     }
 
+    void UberShader::initializeProgram(int32_t index)
+    {
+        GLuint program = programs[index];
+        Locations& location = locations[index];
+        location.viewProj = glGetUniformLocation(program, "uViewProj");
+        location.flags = glGetUniformLocation(program, "uFlags");
+        location.pan = glGetUniformLocation(program, "uPan");
+        location.scale = glGetUniformLocation(program, "uScale");
+        location.tint = glGetUniformLocation(program, "uTint");
+        location.lightCount = glGetUniformLocation(program, "uLightCount");
+        location.lightPosition = glGetUniformLocation(program, "uLightPosition");
+        location.lightColor = glGetUniformLocation(program, "uLightColor");
+        location.lightDirection = glGetUniformLocation(program, "uLightDirection");
+        location.lightData = glGetUniformLocation(program, "uLightData[0]");
+        location.eye = glGetUniformLocation(program, "uEye");
+        location.forward = glGetUniformLocation(program, "uForward");
+        location.clipPlanes = glGetUniformLocation(program, "uClipPlanes");
+        location.clipCount = glGetUniformLocation(program, "uClipCount");
+        location.occlusion = glGetUniformLocation(program, "uOcclusion");
+        location.gamma = glGetUniformLocation(program, "uGamma");
+        glUseProgram(program);
+        glUniform1i(glGetUniformLocation(program, "uTexture"), 0);
+        glUniform1i(glGetUniformLocation(program, "uLightmap"), 1);
+        bool multiTexture = index == CanvasProgram;
+#ifdef __ANDROID__
+        if (index == ActorTextureProgram || index == ClippedActorTextureProgram) {
+            multiTexture = true;
+            location.textureStarts = glGetUniformLocation(program, "uTextureStarts");
+        }
+#endif
+        if (multiTexture) {
+            glUniform1i(glGetUniformLocation(program, "uCanvas1"), 2);
+            glUniform1i(glGetUniformLocation(program, "uCanvas2"), 3);
+            glUniform1i(glGetUniformLocation(program, "uCanvas3"), 4);
+        }
+        glUniform1f(glGetUniformLocation(program, "uDetailDistance"), currentDetailDistance);
+        glUniform1f(location.gamma, 1.0f);
+        current = index;
+        sendState();
+    }
+
     UberShader::~UberShader()
     {
+#ifdef __ANDROID__
+        if (sequentialRangeEbo) glDeleteBuffers(1, &sequentialRangeEbo);
+#endif
         glDeleteBuffers(static_cast<GLsizei>(StreamRingCount), streamEbos);
         glDeleteBuffers(static_cast<GLsizei>(StreamRingCount), streamVbos);
         glDeleteVertexArrays(static_cast<GLsizei>(StreamRingCount), streamVaos);
@@ -756,15 +862,25 @@ void main()
 
     void UberShader::markOthersDirty(uint32_t mask)
     {
-        for (int32_t i = 0; i < ProgramCount; i++) {
+        for (int32_t i = 0; i < initializedPrograms; i++) {
             if (i != current) {
                 dirtyMask[i] |= mask;
             }
         }
     }
 
+    bool UberShader::supportsCanvasMulti() const
+    {
+#ifdef __ANDROID__
+        return programs[CanvasProgram] && !mrtOcclusionActive;
+#else
+        return false;
+#endif
+    }
+
     int32_t UberShader::targetIndex() const
     {
+        if (state.flags & SHADER_CanvasMulti) return CanvasProgram;
         int32_t wanted = ((state.flags & SHADER_AlphaTest) ? 1 : 0) | (state.clipCount > 0 ? 2 : 0);
         if (smoothLightmapActive && (wanted & 2) == 0) {
             wanted |= 4;
@@ -772,7 +888,163 @@ void main()
         if (mrtOcclusionActive) {
             wanted += 6;
         }
+#ifdef __ANDROID__
+        if (bakedLightmapShader && wanted == 0 && state.flags == (SHADER_Textured | SHADER_Lightmap)
+            && programs[BakedLightmapProgram]) return BakedLightmapProgram;
+        if (litLightmapShader && wanted == 0 && state.flags == (SHADER_Textured | SHADER_Lightmap | SHADER_Dynamic)
+            && programs[LitLightmapProgram]) {
+            return groupedLightUpload && programs[GroupedLitProgram] ? GroupedLitProgram : LitLightmapProgram;
+        }
+        if (staticLightShader && wanted < 2 && !(state.flags & SHADER_Dynamic) && programs[StaticLightProgram + wanted]) {
+            return StaticLightProgram + wanted;
+        }
+        if (mirrorFastShader && wanted == 2) {
+            if (bakedLightmapShader && state.flags == (SHADER_Textured | SHADER_Lightmap) && programs[ClipBakedLightmapProgram]) {
+                return ClipBakedLightmapProgram;
+            }
+            if (litLightmapShader && state.flags == (SHADER_Textured | SHADER_Lightmap | SHADER_Dynamic) && programs[ClipLitLightmapProgram]) {
+                return ClipLitLightmapProgram;
+            }
+            if (staticLightShader && !(state.flags & SHADER_Dynamic) && programs[ClipStaticLightProgram]) {
+                return ClipStaticLightProgram;
+            }
+        }
+        if (groupedLightUpload && programs[GroupedProgram + wanted]) return GroupedProgram + wanted;
+#endif
         return wanted;
+    }
+
+    void UberShader::setStaticLightShader(bool enabled)
+    {
+#ifdef __ANDROID__
+        staticLightShader = enabled;
+        select(targetIndex());
+#else
+        (void)enabled;
+#endif
+    }
+
+    void UberShader::setLitLightmapShader(bool enabled)
+    {
+#ifdef __ANDROID__
+        litLightmapShader = enabled;
+        select(targetIndex());
+#else
+        (void)enabled;
+#endif
+    }
+
+    void UberShader::setBakedLightmapShader(bool enabled)
+    {
+#ifdef __ANDROID__
+        bakedLightmapShader = enabled;
+        select(targetIndex());
+#else
+        (void)enabled;
+#endif
+    }
+
+    void UberShader::setMirrorFastShader(bool enabled)
+    {
+#ifdef __ANDROID__
+        mirrorFastShader = enabled;
+        select(targetIndex());
+#else
+        (void)enabled;
+#endif
+    }
+
+    void UberShader::setGroupedLightUpload(bool enabled)
+    {
+#ifdef __ANDROID__
+        if (enabled && initializedPrograms == GroupedProgram) {
+            const int32_t saved = current;
+            for (int32_t index = GroupedProgram; index < ProgramCount; ++index) {
+                const bool lit = index == GroupedLitProgram;
+                const int32_t base = lit ? 0 : index - GroupedProgram;
+                const int32_t flags = base % 6;
+                try {
+                    programs[index] = buildProgram(flags, hardwareClip, base >= 6, lit
+                        ? "#define GROUPED_LIGHT_UPLOAD\n#define LIT_LIGHTMAP\n" : "#define GROUPED_LIGHT_UPLOAD\n");
+                    initializeProgram(index);
+                } catch (const std::exception& err) {
+                    SDL_Log("OpenDE: grouped light program %d unavailable: %s", index, err.what());
+                }
+            }
+            initializedPrograms = ProgramCount;
+            current = saved;
+            glUseProgram(programs[current]);
+        }
+        groupedLightUpload = enabled;
+        select(targetIndex());
+#else
+        (void)enabled;
+#endif
+    }
+
+    bool UberShader::prepareActorTextures(bool clipped)
+    {
+#ifdef __ANDROID__
+        const int32_t index = clipped ? ClippedActorTextureProgram : ActorTextureProgram;
+        if (!programs[index]) {
+            try {
+                programs[index] = buildProgram(clipped ? 3 : 1, clipped && hardwareClip, false,
+                    "#define ACTOR_MULTI\n#define NO_DYNAMIC_LIGHTS\n", "#define ACTOR_MULTI\n");
+            } catch (const std::exception& err) {
+                SDL_Log("OpenDE: actor texture shader unavailable: %s", err.what());
+                return false;
+            }
+            const int32_t saved = current;
+            initializeProgram(index);
+            select(saved);
+        }
+        return locations[index].textureStarts >= 0;
+#else
+        (void)clipped;
+        return false;
+#endif
+    }
+
+    void UberShader::setClippedActorTextures(bool enabled)
+    {
+#ifdef __ANDROID__
+        clippedActorTextures = enabled && prepareActorTextures(true);
+#else
+        (void)enabled;
+#endif
+    }
+
+    bool UberShader::drawActorTextures(const int32_t* firsts, const uint32_t* textures, int32_t ranges, int32_t vertices)
+    {
+#ifdef __ANDROID__
+        const int32_t index = state.clipCount ? ClippedActorTextureProgram : ActorTextureProgram;
+        if ((state.clipCount && !clippedActorTextures) || mrtOcclusionActive || locations[index].textureStarts < 0
+            || (state.flags != SHADER_Textured && state.flags != (SHADER_Textured | SHADER_AlphaTest))) {
+            return false;
+        }
+        const int32_t saved = current;
+        select(index);
+        // Unit 0 is already bound to the first texture; unit 1 belongs to the lightmap.
+        const int32_t end = uploadBase + firsts[0] + vertices;
+        GLint starts[3] = { end, end, end };
+        for (int32_t i = 1; i < 4; ++i) {
+            glActiveTexture(GL_TEXTURE1 + static_cast<GLenum>(i));
+            // All four samplers are read, including the unused slots of a short group.
+            glBindTexture(GL_TEXTURE_2D, i < ranges ? textures[i] : textures[0]);
+            if (i < ranges) starts[i - 1] = uploadBase + firsts[i];
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glUniform3iv(locations[index].textureStarts, 1, starts);
+        drawRange(firsts[0], vertices);
+        select(saved);
+        return true;
+#else
+        (void)firsts;
+        (void)textures;
+        (void)ranges;
+        (void)vertices;
+        return false;
+#endif
     }
 
     void UberShader::use()
@@ -814,6 +1086,22 @@ void main()
         return false;
     }
 
+    void UberShader::uploadLightUniforms() const
+    {
+        const Locations& location = locations[current];
+        const int32_t count = state.lightCount;
+        glUniform1i(location.lightCount, count);
+        if (!count) return;
+        const float* positions = state.lightData;
+        if (location.lightData >= 0) {
+            glUniform4fv(location.lightData, 3 * count, positions);
+        } else {
+            glUniform4fv(location.lightPosition, count, positions);
+            glUniform4fv(location.lightColor, count, positions + 4 * count);
+            glUniform4fv(location.lightDirection, count, positions + 8 * count);
+        }
+    }
+
     void UberShader::sendState()
     {
         const Locations& location = locations[current];
@@ -822,12 +1110,7 @@ void main()
         glUniform2fv(location.pan, 1, state.pan);
         glUniform2fv(location.scale, 1, state.scale);
         glUniform4fv(location.tint, 1, state.tint);
-        glUniform1i(location.lightCount, state.lightCount);
-        if (state.lightCount > 0) {
-            glUniform4fv(location.lightPosition, state.lightCount, state.lightPositions);
-            glUniform4fv(location.lightColor, state.lightCount, state.lightColors);
-            glUniform4fv(location.lightDirection, state.lightCount, state.lightDirections);
-        }
+        uploadLightUniforms();
         glUniform3fv(location.eye, 1, state.eye);
         glUniform3fv(location.forward, 1, state.forward);
         if (state.clipCount > 0) {
@@ -865,12 +1148,7 @@ void main()
         uint32_t remaining = 0;
         if (mask & DIRTY_Lights) {
             if (state.flags & SHADER_Dynamic) {
-                glUniform1i(location.lightCount, state.lightCount);
-                if (state.lightCount > 0) {
-                    glUniform4fv(location.lightPosition, state.lightCount, state.lightPositions);
-                    glUniform4fv(location.lightColor, state.lightCount, state.lightColors);
-                    glUniform4fv(location.lightDirection, state.lightCount, state.lightDirections);
-                }
+                uploadLightUniforms();
             } else {
                 remaining |= DIRTY_Lights;
             }
@@ -913,8 +1191,10 @@ void main()
 
     void UberShader::setQuality(bool smoothLightmap, float detailDistance)
     {
+        currentDetailDistance = detailDistance;
         smoothLightmapActive = smoothLightmap;
         for (GLuint program : programs) {
+            if (!program) continue;
             glUseProgram(program);
             glUniform1f(glGetUniformLocation(program, "uDetailDistance"), detailDistance);
         }
@@ -937,13 +1217,7 @@ void main()
         if (!select(wanted)) {
             glUniform1i(locations[current].flags, flags);
             if ((flags & SHADER_Dynamic) && (dirtyMask[current] & DIRTY_Lights)) {
-                const Locations& location = locations[current];
-                glUniform1i(location.lightCount, state.lightCount);
-                if (state.lightCount > 0) {
-                    glUniform4fv(location.lightPosition, state.lightCount, state.lightPositions);
-                    glUniform4fv(location.lightColor, state.lightCount, state.lightColors);
-                    glUniform4fv(location.lightDirection, state.lightCount, state.lightDirections);
-                }
+                uploadLightUniforms();
                 dirtyMask[current] &= ~DIRTY_Lights;
             }
         }
@@ -1115,9 +1389,9 @@ void main()
         if (count == 0 && state.lightCount == 0) {
             return;
         }
-        float* positions = state.lightPositions;
-        float* colors = state.lightColors;
-        float* directions = state.lightDirections;
+        float* positions = state.lightData;
+        float* colors = positions + count * 4;
+        float* directions = colors + count * 4;
         if (count == static_cast<size_t>(state.lightCount)) {
             bool same = true;
             for (size_t i = 0; i < count; i++) {
@@ -1153,13 +1427,7 @@ void main()
         }
         state.lightCount = static_cast<int32_t>(count);
         markOthersDirty(DIRTY_Lights);
-        const Locations& location = locations[current];
-        glUniform1i(location.lightCount, state.lightCount);
-        if (state.lightCount > 0) {
-            glUniform4fv(location.lightPosition, state.lightCount, positions);
-            glUniform4fv(location.lightColor, state.lightCount, colors);
-            glUniform4fv(location.lightDirection, state.lightCount, directions);
-        }
+        uploadLightUniforms();
         dirtyMask[current] &= ~DIRTY_Lights;
     }
 
@@ -1292,13 +1560,60 @@ void main()
 #endif
     }
 
+#ifdef __ANDROID__
+    void UberShader::setSequentialRangeIndices(bool enabled)
+    {
+        if (enabled == (sequentialRangeEbo != 0)) return;
+        GLint previousVao = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previousVao);
+        boundVao = static_cast<uint32_t>(previousVao);
+        if (enabled) {
+            // 0xffff is reserved for fixed-index primitive restart on GLES.
+            std::vector<uint16_t> indices(UINT16_MAX);
+            std::iota(indices.begin(), indices.end(), uint16_t{0});
+            glGenBuffers(1, &sequentialRangeEbo);
+            if (!sequentialRangeEbo) return;
+            bindVao(streamVaos[0]);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sequentialRangeEbo);
+            const GLsizeiptr bytes = static_cast<GLsizeiptr>(indices.size() * sizeof(uint16_t));
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, bytes, indices.data(), GL_STATIC_DRAW);
+            GLint allocated = 0;
+            glGetBufferParameteriv(GL_ELEMENT_ARRAY_BUFFER, GL_BUFFER_SIZE, &allocated);
+            if (allocated != bytes) {
+                glDeleteBuffers(1, &sequentialRangeEbo);
+                sequentialRangeEbo = 0;
+            }
+        } else {
+            glDeleteBuffers(1, &sequentialRangeEbo);
+            sequentialRangeEbo = 0;
+        }
+        // The element binding belongs to the VAO. Only touch the stream ring;
+        // static BSP geometry keeps its own uploaded index ranges.
+        for (uint32_t vao : streamVaos) {
+            bindVao(vao);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sequentialRangeEbo);
+        }
+        bindVao(static_cast<uint32_t>(previousVao));
+    }
+#endif
+
     void UberShader::drawRange(int32_t first, int32_t count, uint32_t primitive)
     {
         if (count <= 0) {
             return;
         }
         bindVao(streamVaos[streamRingIndex]);
-        glDrawArrays(primitive, uploadBase + first, count);
+        const int32_t start = uploadBase + first;
+#ifdef __ANDROID__
+        if (sequentialRangeEbo && start >= 0 && count <= static_cast<int32_t>(UINT16_MAX) - start) {
+            const uintptr_t offset = static_cast<uintptr_t>(start) * sizeof(uint16_t);
+            glDrawRangeElements(primitive, static_cast<GLuint>(start), static_cast<GLuint>(start + count - 1),
+                                count, GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(offset));
+        } else
+#endif
+        {
+            glDrawArrays(primitive, start, count);
+        }
         frameDrawCalls++;
         if (primitive == GL_TRIANGLES) {
             frameTriangles += count / 3;
@@ -1400,7 +1715,21 @@ void main()
             }
             glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(streamEboOffset), static_cast<GLsizeiptr>(bytes), fallbackIndices.data());
         }
-        glDrawElements(GL_TRIANGLES, total, GL_UNSIGNED_INT, reinterpret_cast<const void*>(streamEboOffset));
+        const void* indices = reinterpret_cast<const void*>(streamEboOffset);
+        if (streamRangeHint) {
+            // Translucent geometry can arrive in depth order rather than vertex order.
+            uint32_t low = UINT32_MAX;
+            uint32_t high = 0;
+            for (int32_t i = 0; i < ranges; ++i) {
+                if (counts[i] <= 0) continue;
+                const uint32_t first = static_cast<uint32_t>(firsts[i]);
+                low = std::min(low, first);
+                high = std::max(high, first + static_cast<uint32_t>(counts[i] - 1));
+            }
+            glDrawRangeElements(GL_TRIANGLES, low, high, total, GL_UNSIGNED_INT, indices);
+        } else {
+            glDrawElements(GL_TRIANGLES, total, GL_UNSIGNED_INT, indices);
+        }
         streamEboOffset += bytes;
         frameDrawCalls++;
         frameTriangles += total / 3;
@@ -1463,20 +1792,27 @@ void main()
 #endif
     }
 
-    void UberShader::drawStaticIndexed(uint32_t vao, size_t byteOffset, int32_t count)
+    void UberShader::drawStaticIndexed(uint32_t vao, size_t byteOffset, int32_t count, int32_t firstVertex, int32_t lastVertex)
     {
 #ifdef __ANDROID__
         if (count <= 0) {
             return;
         }
         bindVao(vao);
-        glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, reinterpret_cast<const void*>(byteOffset));
+        const void* indices = reinterpret_cast<const void*>(byteOffset);
+        if (firstVertex >= 0) {
+            glDrawRangeElements(GL_TRIANGLES, static_cast<GLuint>(firstVertex), static_cast<GLuint>(lastVertex), count, GL_UNSIGNED_INT, indices);
+        } else {
+            glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, indices);
+        }
         frameDrawCalls++;
         frameTriangles += count / 3;
 #else
         (void)vao;
         (void)byteOffset;
         (void)count;
+        (void)firstVertex;
+        (void)lastVertex;
 #endif
     }
 

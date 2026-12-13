@@ -26,6 +26,9 @@ namespace dx {
         struct NativeMaps {
             std::unordered_map<std::string, NativeFunction> byName;
             std::unordered_map<std::string, ScriptOverrideEntry> scriptOverrides;
+            std::unordered_map<std::string, ScriptOverrideEntry> optionalScriptOverrides;
+            std::vector<std::pair<UFunction*, NativeFunction>> linkedOptionalOverrides;
+            bool optionalOverridesEnabled = false;
             std::set<std::string> warned;
         };
 
@@ -989,6 +992,17 @@ namespace dx {
             step(object, target);
             if (nullContext == target) {
                 targetProp->clear(target);
+            } else if (targetProp->type == PropType::Object) {
+                if (!(targetProp->outer && (targetProp->outer->typeBits & OBJ_Function)) || targetProp->isDestroyRelation) {
+                    UObject* assigned = nullptr;
+                    std::memcpy(&assigned, target, sizeof(assigned));
+                    if (assigned) {
+                        assigned->everReferenced = true;
+                        if (targetProp->isDestroyRelation) {
+                            assigned->destroyRelationMask |= 3;
+                        }
+                    }
+                }
             }
             nullContext = nullptr;
             return;
@@ -1354,10 +1368,36 @@ namespace dx {
             nativeMaps().scriptOverrides[lowerKey(className) + "." + lowerKey(functionName)] = { function, expectedScriptSize, expectedScriptHash };
         }
 
+        void registerOptionalScriptOverride(std::string_view className, std::string_view functionName, NativeFunction function, size_t expectedScriptSize, uint64_t expectedScriptHash)
+        {
+            nativeMaps().optionalScriptOverrides[lowerKey(className) + "." + lowerKey(functionName)] = { function, expectedScriptSize, expectedScriptHash };
+        }
+
+        void setOptionalScriptOverridesEnabled(bool enabled)
+        {
+            auto& maps = nativeMaps();
+            maps.optionalOverridesEnabled = enabled;
+            for (const auto& entry : maps.linkedOptionalOverrides) {
+                UFunction* fn = entry.first;
+                if (!fn) {
+                    continue;
+                }
+                if (enabled) {
+                    fn->native = entry.second;
+                    fn->functionFlags |= FUNC_Native;
+                } else {
+                    fn->native = nullptr;
+                    fn->functionFlags &= ~FUNC_Native;
+                }
+            }
+        }
+
         NativeFunction findScriptOverride(UFunction* function)
         {
-            auto& overrides = nativeMaps().scriptOverrides;
-            if (!function || overrides.empty() || !function->outer) {
+            auto& maps = nativeMaps();
+            auto& overrides = maps.scriptOverrides;
+            auto& optOverrides = maps.optionalScriptOverrides;
+            if (!function || (overrides.empty() && optOverrides.empty()) || !function->outer) {
                 return nullptr;
             }
             std::string key;
@@ -1375,8 +1415,14 @@ namespace dx {
             if (key.empty()) {
                 return nullptr;
             }
+            bool isOptional = false;
             auto it = overrides.find(key);
             if (it == overrides.end()) {
+                it = optOverrides.find(key);
+                isOptional = true;
+            }
+            const auto& targetMap = isOptional ? optOverrides : overrides;
+            if (it == targetMap.end()) {
                 return nullptr;
             }
             const ScriptOverrideEntry& entry = it->second;
@@ -1385,12 +1431,38 @@ namespace dx {
                 if (function->script.size() != entry.expectedSize || actualHash != entry.expectedHash) {
                     return nullptr;
                 }
-                return entry.fn;
+                if (isOptional) {
+                bool recorded = false;
+                for (const auto& linked : maps.linkedOptionalOverrides) {
+                    if (linked.first == function) {
+                        recorded = true;
+                        break;
+                    }
+                }
+                if (!recorded) {
+                    maps.linkedOptionalOverrides.push_back({ function, entry.fn });
+                }
+                return maps.optionalOverridesEnabled ? entry.fn : nullptr;
+            }
+            return entry.fn;
             }
 #ifdef __ANDROID__
             __android_log_print(ANDROID_LOG_INFO, "OpenDE_Override", "%s size=%zu hash=0x%016llxULL",
                 key.c_str(), function->script.size(), static_cast<unsigned long long>(actualHash));
 #endif
+            if (isOptional) {
+                bool recorded = false;
+                for (const auto& linked : maps.linkedOptionalOverrides) {
+                    if (linked.first == function) {
+                        recorded = true;
+                        break;
+                    }
+                }
+                if (!recorded) {
+                    maps.linkedOptionalOverrides.push_back({ function, entry.fn });
+                }
+                return maps.optionalOverridesEnabled ? entry.fn : nullptr;
+            }
             return entry.fn;
         }
 
@@ -1687,6 +1759,15 @@ namespace dx {
 
             for (size_t i = outCount; i > 0; i--) {
                 outs[i - 1].property->copyAll(outs[i - 1].address, localsPtr + outs[i - 1].property->offset);
+                if (outs[i - 1].property->type == PropType::Object) {
+                    for (int32_t k = 0; k < outs[i - 1].property->arrayDim; ++k) {
+                        UObject* assigned = nullptr;
+                        std::memcpy(&assigned, outs[i - 1].address + static_cast<size_t>(k) * sizeof(UObject*), sizeof(assigned));
+                        if (assigned) {
+                            assigned->everReferenced = true;
+                        }
+                    }
+                }
             }
             if (result && function->returnParm) {
                 function->returnParm->copyAll(static_cast<uint8_t*>(result), localsPtr + function->returnParm->offset);

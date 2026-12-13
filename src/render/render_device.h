@@ -93,6 +93,7 @@ namespace dx {
     constexpr int32_t SHADER_Detail = 32;
     constexpr int32_t SHADER_Fog = 64;
     constexpr int32_t SHADER_Fullbright = 128;
+    constexpr int32_t SHADER_CanvasMulti = 256;
     constexpr size_t MaxDynamicLights = 32;
 
     enum class BlendMode : uint8_t {
@@ -169,6 +170,17 @@ namespace dx {
         virtual void setTint(float r, float g, float b, float a) = 0;
         virtual void setEye(const Vector& eye, const Vector& forward) = 0;
         virtual void setDynamicLights(const std::vector<DynamicLight>& lights) = 0;
+        virtual void setStaticLightShader(bool) {}
+        virtual void setLitLightmapShader(bool) {}
+        virtual void setBakedLightmapShader(bool) {}
+        virtual void setMirrorFastShader(bool) {}
+        virtual void setStreamRangeHint(bool) {}
+#ifdef __ANDROID__
+        virtual void setSequentialRangeIndices(bool) {}
+#endif
+        virtual void setGroupedLightUpload(bool) {}
+        virtual bool prepareActorTextures() { return false; }
+        virtual bool drawActorTextures(const int32_t*, const uint32_t*, int32_t, int32_t) { return false; }
         virtual void bindTexture(uint32_t texture) = 0;
         virtual void bindLightmap(uint32_t texture) = 0;
 
@@ -190,11 +202,13 @@ namespace dx {
             return nullptr;
         }
         virtual void endStaticIndexUpload() {}
-        virtual void drawStaticIndexed(uint32_t geometry, size_t byteOffset, int32_t count)
+        virtual void drawStaticIndexed(uint32_t geometry, size_t byteOffset, int32_t count, int32_t firstVertex, int32_t lastVertex)
         {
             (void)geometry;
             (void)byteOffset;
             (void)count;
+            (void)firstVertex;
+            (void)lastVertex;
         }
 
         virtual uint32_t createQuery() = 0;
@@ -223,5 +237,6 @@ namespace dx {
         {
             batches = verts = samplerSwitches = scissorSwitches = texSwitches = stateSwitches = 0;
         }
+        virtual void setClippedActorTextures(bool) {}
     };
 }

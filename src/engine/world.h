@@ -62,6 +62,8 @@ namespace dx {
         static World* current;
 #ifdef __ANDROID__
         static inline bool useBasedActorIndex = true;
+        static inline bool indexAllActors = false;
+        static inline bool indexRadiusActors = false;
         static inline bool reuseBasedActorIndex = true;
         static inline bool useCyclePawnIndex = true;
 #else
@@ -105,6 +107,18 @@ namespace dx {
         void tickPawnSenses(UObject* pawn, float deltaSeconds);
         void aiEvents();
         void cleanupDestroyed();
+        static inline bool singleScrub = false;
+        static inline bool quadScrub = false;
+        static inline bool shortScrub = false;
+        static inline bool parallelScrub = false;
+        static inline bool parallelDestroy = false;
+#ifdef __ANDROID__
+        static inline bool liveRuntimeScrub = false;
+        static inline bool proveDestroyRelations = false;
+        static inline bool blockDestroyRelations = false;
+        static inline bool trackDestroyRelations = false;
+        static inline bool skipUnreferencedScrub = false;
+#endif
 
         ULevel* level = nullptr;
         UObject* levelInfo = nullptr;
@@ -143,9 +157,12 @@ namespace dx {
         std::vector<UObject*> newlySpawned;
         size_t runtimeStart = 0;
         std::function<void(UObject*, float)> inputHook;
+        // Both scans must finish before returning to the simulation.
+        std::function<void(std::function<void()>, std::function<void()>)> runScrubPair;
         float profSyncMs = 0;
         float profActorMs = 0;
         float profAiMs = 0;
+        float profCleanupMs = 0;
         int profTickedCount = 0;
         float profTickPlayerVmMs = 0;
         bool profDetail = false;
@@ -161,6 +178,10 @@ namespace dx {
     private:
         friend void setBase(UObject* a, UObject* newBase, bool notify);
 
+#ifdef __ANDROID__
+        std::vector<UObject*> liveRuntimeObjects;
+        size_t runtimeScrubEnd = 0;
+#endif
         uint64_t baseRelationsVersion = 0;
         uint64_t basedActorIndexVersion = 0;
         uint32_t basedActorIndexFrame = 0;
@@ -178,6 +199,7 @@ namespace dx {
         uint64_t actorDestroySeq = 0;
         std::unordered_map<const UClass*, std::vector<size_t>> cycleClassSlots;
         uint64_t cycleClassVersion = ~uint64_t{0};
+
     };
 
     namespace engine {

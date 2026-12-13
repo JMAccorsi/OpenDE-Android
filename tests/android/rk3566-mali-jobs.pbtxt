@@ -1,0 +1,20 @@
+buffers { size_kb: 24576 fill_policy: RING_BUFFER }
+duration_ms: 6500
+data_sources {
+  config {
+    name: "linux.ftrace"
+    ftrace_config {
+      ftrace_events: "sched/sched_switch"
+      ftrace_events: "sched/sched_waking"
+      ftrace_events: "power/cpu_frequency"
+      ftrace_events: "power/gpu_frequency"
+      ftrace_events: "mali/mali_JM_SUBMIT"
+      ftrace_events: "mali/mali_JM_JOB_DONE"
+      ftrace_events: "mali/mali_job_slots_event"
+      atrace_categories: "gfx"
+      atrace_apps: "com.opende.deusex:game"
+    }
+  }
+}
+data_sources { config { name: "android.surfaceflinger.frametimeline" } }
+data_sources { config { name: "linux.process_stats" process_stats_config { scan_all_processes_on_start: true } } }

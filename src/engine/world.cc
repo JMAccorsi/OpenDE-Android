@@ -18,6 +18,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <unordered_map>
@@ -112,6 +113,79 @@ namespace dx {
                 }
             }
             return table.emplace(cls, std::move(offsets)).first->second;
+        }
+
+        struct ScrubLayout {
+            std::vector<size_t> singles;
+            std::vector<size_t> quads;
+            std::vector<size_t> pairs;
+            std::vector<size_t> triples;
+        };
+
+        const ScrubLayout& scrubLayout(UClass* cls, bool shortRuns)
+        {
+            if (const auto* cached = static_cast<const ScrubLayout*>(cls->scrubLayoutCache[shortRuns])) {
+                return *cached;
+            }
+            // Options may change after a class has already been visited.
+            static std::unordered_map<UClass*, ScrubLayout> layouts[2];
+            auto [entry, inserted] = layouts[shortRuns].try_emplace(cls);
+            if (inserted) {
+                auto offsets = objectReferences(cls);
+                std::sort(offsets.begin(), offsets.end());
+                for (size_t i = 0; i < offsets.size();) {
+                    const size_t offset = offsets[i];
+                    size_t count = 1;
+                    while (count < 4 && count < offsets.size() - i && offsets[i + count] == offset + count * sizeof(UObject*)) {
+                        ++count;
+                    }
+                    if (count == 4) {
+                        entry->second.quads.push_back(offset);
+                    } else if (shortRuns && count == 3) {
+                        entry->second.triples.push_back(offset);
+                    } else if (shortRuns && count == 2) {
+                        entry->second.pairs.push_back(offset);
+                    } else {
+                        entry->second.singles.push_back(offset);
+                        count = 1;
+                    }
+                    i += count;
+                }
+            }
+            cls->scrubLayoutCache[shortRuns] = &entry->second;
+            return entry->second;
+        }
+
+        template<size_t Count>
+        void scrubReferenceRuns(uint8_t* data, const std::vector<size_t>& offsets)
+        {
+            for (size_t offset : offsets) {
+                UObject* refs[Count];
+                std::memcpy(refs, data + offset, sizeof(refs));
+                uintptr_t any = 0;
+                for (UObject* ref : refs) any |= reinterpret_cast<uintptr_t>(ref);
+                if (!any) {
+                    continue;
+                }
+                for (size_t i = 0; i < Count; ++i) {
+                    if (refs[i] && refs[i]->destroyed) {
+                        *reinterpret_cast<UObject**>(data + offset + i * sizeof(UObject*)) = nullptr;
+                    }
+                }
+            }
+        }
+
+        void scrubPackedReferences(uint8_t* data, const ScrubLayout& layout, bool shortRuns)
+        {
+            scrubReferenceRuns<4>(data, layout.quads);
+            if (shortRuns) {
+                scrubReferenceRuns<2>(data, layout.pairs);
+                scrubReferenceRuns<3>(data, layout.triples);
+            }
+            for (size_t offset : layout.singles) {
+                UObject*& ref = *reinterpret_cast<UObject**>(data + offset);
+                if (ref && ref->destroyed) ref = nullptr;
+            }
         }
     }
 
@@ -213,6 +287,8 @@ namespace dx {
         }
         actor::Owner(a) = newOwner;
         if (newOwner) {
+            newOwner->destroyRelationMask |= 1;
+            newOwner->everReferenced = true;
             vm::Call(newOwner, Name("GainedChild")).obj(a).run();
         }
     }
@@ -235,6 +311,9 @@ namespace dx {
             vm::Call(base, Name("Detach")).obj(a).run();
         }
         actor::Base(a) = newBase;
+        if (newBase) {
+            newBase->everReferenced = true;
+        }
         if (World* world = World::current; world && ((base && base != level) || (newBase && newBase != level))) {
             world->baseRelationsVersion++;
         }
@@ -290,6 +369,11 @@ namespace dx {
             }
             if (available >= 0) {
                 actor::Touching(a, available) = other;
+                a->everReferenced = true;
+                if (other) {
+                    other->destroyRelationMask |= 2;
+                    other->everReferenced = true;
+                }
                 vm::Call(a, Name("Touch")).obj(other).run();
                 if (actor::Touching(a, available) != other) {
                     return false;
@@ -474,6 +558,28 @@ namespace dx {
         if (restored) {
             savegame::levelRestored(*this);
         }
+        for (UObject* obj : objects::all()) {
+            if (obj) {
+                obj->everReferenced = true;
+            }
+        }
+        for (size_t i = 0; i < actors.size(); ++i) {
+            UObject* a = actors[i];
+            if (!a) {
+                continue;
+            }
+            a->worldActorSlot = static_cast<int32_t>(i);
+            if (a->data) {
+                if (UObject* own = actor::Owner(a)) {
+                    own->destroyRelationMask |= 1;
+                }
+                for (int t = 0; t < 4; ++t) {
+                    if (UObject* tch = actor::Touching(a, t)) {
+                        tch->destroyRelationMask |= 2;
+                    }
+                }
+            }
+        }
         levelinfo::TimeSeconds(levelInfo) = timeSeconds;
         char host[256] = {};
 #ifdef _WIN32
@@ -601,6 +707,10 @@ namespace dx {
             vm::event(gameInfo, Name("DetailChange"));
         }
         runtimeStart = objects::all().size();
+#ifdef __ANDROID__
+        liveRuntimeObjects.clear();
+        runtimeScrubEnd = runtimeStart;
+#endif
 
         UClass* playerClass = nullptr;
         std::string className = option(parsed, "Class");
@@ -852,6 +962,23 @@ namespace dx {
             cls->copyValue(a->data, templateActor->data);
             objects::syncObjectProperties(a);
         }
+        if (templateActor && templateActor->data && a->data) {
+            for (size_t offset : objectReferences(cls)) {
+                UObject* ref = *reinterpret_cast<UObject**>(a->data + offset);
+                if (ref) {
+                    ref->everReferenced = true;
+                }
+            }
+            if (UObject* own = actor::Owner(a)) {
+                own->destroyRelationMask |= 1;
+            }
+            for (int t = 0; t < 4; ++t) {
+                if (UObject* tch = actor::Touching(a, t)) {
+                    tch->destroyRelationMask |= 2;
+                }
+            }
+        }
+        a->worldActorSlot = static_cast<int32_t>(actors.size());
         actors.push_back(a);
         actorsVersion++;
         if (a->hasClassBit(CLS_Mover)) {
@@ -886,6 +1013,9 @@ namespace dx {
             setOwner(a, owner);
         }
         actor::Instigator(a) = instigator;
+        if (instigator) {
+            instigator->everReferenced = true;
+        }
         vm::event(a, Name("Spawned"));
         vm::event(a, Name("PreBeginPlay"));
         vm::event(a, Name("BeginPlay"));
@@ -922,6 +1052,56 @@ namespace dx {
         return a;
     }
 
+#ifdef __ANDROID__
+    // Read the authoritative fields after Destroyed returns. Actor property
+    // addresses can be written directly by scripts and native callbacks.
+    template<bool checkWholeBlock>
+    static size_t firstDestroyRelation(const std::vector<UObject*>& actors, UObject* victim, size_t& victimSlot)
+    {
+        constexpr size_t blockSize = 8;
+        for (size_t start = 0; start < actors.size(); start += blockSize) {
+            const size_t count = std::min(blockSize, actors.size() - start);
+            const uint8_t* properties[blockSize];
+            for (size_t j = 0; j < count; ++j) {
+                UObject* holder = actors[start + j];
+                if (holder == victim && victimSlot == actors.size()) {
+                    victimSlot = start + j;
+                }
+                properties[j] = nullptr;
+                if (holder && holder != victim && !holder->destroyed) {
+                    if (!holder->data) {
+                        return start; // Leave this entire unverified block to the normal loop.
+                    }
+                    properties[j] = holder->data;
+                }
+            }
+            unsigned hasRelation = 0;
+            for (size_t j = 0; j < count; ++j) {
+                const uint8_t* data = properties[j];
+                if (data) {
+                    UObject* owner;
+                    UObject* touching[4];
+                    std::memcpy(&owner, data + offsets_actor.Owner, sizeof(owner));
+                    std::memcpy(touching, data + offsets_actor.Touching, sizeof(touching));
+                    if constexpr (checkWholeBlock) {
+                        hasRelation |= owner == victim;
+                        for (UObject* contact : touching) {
+                            hasRelation |= contact == victim;
+                        }
+                    } else if (owner == victim || std::find(touching, touching + 4, victim) != touching + 4) {
+                        return start + j;
+                    }
+                }
+            }
+            if (hasRelation) {
+                // Re-read this block in slot order before dispatching callbacks.
+                return start;
+            }
+        }
+        return actors.size();
+    }
+#endif
+
     bool World::destroy(UObject* a)
     {
         if (!a) {
@@ -955,7 +1135,49 @@ namespace dx {
         if (a->destroyed) {
             return true;
         }
-        for (UObject* other : actors) {
+        // Callbacks may spawn actors and reallocate the vector. Keep the original
+        // scan limit, but resolve the next slot only after the callback returns.
+        const size_t limit = actors.size();
+        size_t first = 0;
+#ifdef __ANDROID__
+        size_t victimSlot = limit;
+        bool slotKnown = false;
+        if (trackDestroyRelations && a->destroyRelationMask == 0) {
+            first = limit;
+            if (a->worldActorSlot >= 0 && static_cast<size_t>(a->worldActorSlot) < actors.size()
+                && actors[static_cast<size_t>(a->worldActorSlot)] == a) {
+                victimSlot = static_cast<size_t>(a->worldActorSlot);
+                slotKnown = true;
+            }
+        } else if (proveDestroyRelations) {
+            first = blockDestroyRelations ? firstDestroyRelation<true>(actors, a, victimSlot)
+                                          : firstDestroyRelation<false>(actors, a, victimSlot);
+            slotKnown = first == limit;
+        } else
+#endif
+        if (parallelDestroy && inTick && runScrubPair && limit >= 512) {
+            // Only the prefix before the first callback is safe to skip. A
+            // LostChild or UnTouch handler can change any subsequent slot.
+            auto firstRelated = [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) {
+                    UObject* other = actors[i];
+                    if (other && other != a && !other->destroyed) {
+                        UObject* const* touching = &actor::Touching(other, 0);
+                        if (actor::Owner(other) == a || std::find(touching, touching + 4, a) != touching + 4) {
+                            return i;
+                        }
+                    }
+                }
+                return limit;
+            };
+            const size_t middle = limit / 2;
+            size_t tail = limit;
+            runScrubPair([&] { tail = firstRelated(middle, limit); },
+                         [&] { first = firstRelated(0, middle); });
+            first = std::min(first, tail);
+        }
+        for (size_t index = first; index < limit && index < actors.size(); ++index) {
+            UObject* other = actors[index];
             if (!other || other == a || other->destroyed) {
                 continue;
             }
@@ -971,11 +1193,28 @@ namespace dx {
         }
         if (actor::Owner(a)) {
             vm::Call(actor::Owner(a), Name("LostChild")).obj(a).run();
+#ifdef __ANDROID__
+            // Even on the no-relation path the final callback can move slots.
+            slotKnown = false;
+#endif
         }
-        auto it = std::find(actors.begin(), actors.end(), a);
+#ifdef __ANDROID__
+        if (!slotKnown && trackDestroyRelations && a->worldActorSlot >= 0
+            && static_cast<size_t>(a->worldActorSlot) < actors.size()
+            && actors[static_cast<size_t>(a->worldActorSlot)] == a) {
+            victimSlot = static_cast<size_t>(a->worldActorSlot);
+            slotKnown = true;
+        }
+#endif
+        auto it =
+#ifdef __ANDROID__
+            slotKnown ? actors.begin() + static_cast<ptrdiff_t>(victimSlot) :
+#endif
+            std::find(actors.begin(), actors.end(), a);
         if (it != actors.end()) {
             *it = nullptr;
         }
+        a->worldActorSlot = -1;
         actorsVersion++;
         if (a->hasClassBit(CLS_Mover)) {
             moverActorsVersion++;
@@ -1072,31 +1311,107 @@ namespace dx {
         }
         pendingCleanup = false;
         UEventManager* manager = levelInfo ? cast<UEventManager>(levelinfo::EventManager(levelInfo)) : nullptr;
+        bool needsScrub = !skipUnreferencedScrub;
         for (UObject* a : destroyedActors) {
+            if (a && (a->everReferenced || a->destroyRelationMask != 0)) {
+                needsScrub = true;
+            }
             if (manager) {
                 manager->destroyActor(a);
             }
         }
         destroyedActors.clear();
-        auto scrub = [](UObject* object) {
-            if (!object || object->destroyed || !object->data || !object->cls) {
-                return;
-            }
-            for (size_t offset : objectReferences(object->cls)) {
-                UObject*& reference = *reinterpret_cast<UObject**>(object->data + offset);
-                if (reference && reference->destroyed) {
-                    reference = nullptr;
+        if (needsScrub) {
+            struct ScrubJob {
+                uint8_t* data;
+                const ScrubLayout* layout;
+            };
+            static std::vector<ScrubJob> jobs[2];
+            jobs[0].clear();
+            jobs[1].clear();
+            const bool shortRuns = shortScrub;
+            const bool parallel = parallelScrub && quadScrub && runScrubPair && actors.size() >= 256;
+            if (parallel) {
+                for (auto& batch : jobs) {
+                    if (batch.capacity() < actors.size() / 2) {
+                        batch.reserve(actors.size() / 2);
+                    }
                 }
             }
-        };
-        for (UObject* a : actors) {
-            scrub(a);
-        }
-        const std::vector<UObject*>& all = objects::all();
-        for (size_t i = runtimeStart; i < all.size(); i++) {
-            scrub(all[i]);
+            // Return liveness, even for a registered object whose properties have
+            // not yet been loaded: a later cleanup may need to scrub its data.
+            auto scrub = [&](UObject* object) {
+                if (!object || object->destroyed) {
+                    return false;
+                }
+                if (!object->data || !object->cls) {
+                    return true;
+                }
+                if (quadScrub) {
+                    const auto& layout = scrubLayout(object->cls, shortRuns);
+                    if (parallel) {
+                        // Duplicate visits to the same object always go to the same thread.
+                        // Resolve the lazy class layouts here, before launching either scan.
+                        jobs[(object->handle >> 5) & 1].push_back({object->data, &layout});
+                    } else {
+                        scrubPackedReferences(object->data, layout, shortRuns);
+                    }
+                    return true;
+                }
+                for (size_t offset : objectReferences(object->cls)) {
+                    UObject*& reference = *reinterpret_cast<UObject**>(object->data + offset);
+                    if (reference && reference->destroyed) {
+                        reference = nullptr;
+                    }
+                }
+                return true;
+            };
+            const std::vector<UObject*>& all = objects::all();
+            for (UObject* a : actors) {
+                // Registered runtime actors are also visited by the pass below. Handles
+                // are table indices; preserve coverage for actors outside that table.
+                if (singleScrub && a && a->handle >= runtimeStart && a->handle < all.size() && all[a->handle] == a) {
+                    continue;
+                }
+                scrub(a);
+            }
+#ifdef __ANDROID__
+            if (liveRuntimeScrub && !objects::editorMode()) {
+                // Gameplay destruction is final. Retire newly dead entries, then
+                // visit the append-only registry tail in the same order as a full scan.
+                std::erase_if(liveRuntimeObjects, [&](UObject* object) { return !scrub(object); });
+                for (size_t i = runtimeScrubEnd; i < all.size(); ++i) {
+                    if (scrub(all[i])) {
+                        liveRuntimeObjects.push_back(all[i]);
+                    }
+                }
+                runtimeScrubEnd = all.size();
+            } else
+#endif
+            {
+#ifdef __ANDROID__
+                liveRuntimeObjects.clear();
+                runtimeScrubEnd = runtimeStart;
+#endif
+                for (size_t i = runtimeStart; i < all.size(); i++) {
+                    scrub(all[i]);
+                }
+            }
+            if (parallel) {
+                auto scan = [&](int batch) {
+                    for (const ScrubJob& job : jobs[batch]) {
+                        scrubPackedReferences(job.data, *job.layout, shortRuns);
+                    }
+                };
+                runScrubPair([&] { scan(0); }, [&] { scan(1); });
+            }
         }
         actors.erase(std::remove(actors.begin() + std::min<ptrdiff_t>(2, static_cast<ptrdiff_t>(actors.size())), actors.end(), nullptr), actors.end());
+        for (size_t i = 0; i < actors.size(); ++i) {
+            if (actors[i]) {
+                actors[i]->worldActorSlot = static_cast<int32_t>(i);
+            }
+        }
         actorsVersion++;
         if (level) {
             level->actors = actors;
@@ -1621,7 +1936,9 @@ namespace dx {
             }
         }
         tickParity = tickParity ? 0 : 1;
+        float twc = nowMs();
         cleanupDestroyed();
+        profCleanupMs = nowMs() - twc;
     }
 
     bool World::calcView(Vector& location, Rotator& rotation, float& fov)

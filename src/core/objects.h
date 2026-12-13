@@ -74,6 +74,7 @@ namespace dx {
         const std::vector<UObject*>& all();
         void flushLoads();
         void queueLoad(UObject* object);
+        inline bool cacheClassExports = false;
         UClass* findClass(std::string_view path);
         UClass* intrinsicClass(Name className);
         bool isIntrinsic(const UObject* object);

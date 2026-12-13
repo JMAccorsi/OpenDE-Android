@@ -1206,6 +1206,9 @@ namespace dx {
             }
             UObject* object = type == PropType::Class ? objects::findClass(path) : objects::loadObject(path, expected);
             *reinterpret_cast<UObject**>(memory) = object;
+            if (object && type == PropType::Object) {
+                object->everReferenced = true;
+            }
             return object != nullptr;
         }
         case PropType::Name:

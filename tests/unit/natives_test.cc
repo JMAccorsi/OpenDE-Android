@@ -387,6 +387,81 @@ TEST_CASE("AllActors visits actors spawned inside the loop and CycleActors wraps
     CHECK(index == last);
 }
 
+#ifdef __ANDROID__
+TEST_CASE("RadiusActors reads positions and radii again after each yield", "[data]")
+{
+    IslandWorld island;
+    auto& world = island.world;
+    const auto original = dx::World::indexRadiusActors;
+    const dx::Vector spawnAt = dx::actor::Location(world.player());
+    for (bool indexed : {false, true}) {
+        dx::World::indexRadiusActors = indexed;
+        // Keep each group separate from the island and the preceding iteration.
+        const dx::Vector origin{15000.0f, indexed ? -15000.0f : 15000.0f, 15000.0f};
+        auto makeSwitch = [&](float x) {
+            auto* actor = spawnClass(world, "DeusEx.Switch1", spawnAt);
+            dx::actor::Location(actor) = origin + dx::Vector{x, 0, 0};
+            dx::actor::CollisionRadius(actor) = 0;
+            return actor;
+        };
+        auto* caller = makeSwitch(0);
+        auto* moved = makeSwitch(120);
+        auto* expanded = makeSwitch(155);
+        auto* removed = makeSwitch(60);
+        auto* boundary = makeSwitch(175);
+        dx::actor::CollisionRadius(boundary) = 75;
+        dx::UObject* added = nullptr;
+        mutateActorList = [&] {
+            dx::actor::Location(moved) = origin;
+            dx::actor::CollisionRadius(expanded) = 56;
+            world.destroy(removed);
+            added = makeSwitch(50);
+        };
+        Bytecode radius;
+        radius.native(310).object(caller->cls->superClass()).member(caller, "Target").f(100).end();
+        const auto found = runIterator(caller, radius);
+        mutateActorList = {};
+        CHECK(found == std::vector<dx::UObject*>{caller, moved, expanded, added});
+        CHECK(dx::actor::Target(caller) == nullptr);
+    }
+    dx::World::indexRadiusActors = original;
+}
+
+TEST_CASE("AllActors class index observes tag changes and spawns between yields", "[data]")
+{
+    IslandWorld island;
+    auto& world = island.world;
+    const dx::Vector location = dx::actor::Location(world.player());
+    const dx::Name tag("AllActorsIndexTest");
+    const bool originalOption = dx::World::indexAllActors;
+    for (bool indexed : { false, true }) {
+        dx::World::indexAllActors = indexed;
+        auto* caller = spawnClass(world, "DeusEx.Switch1", location);
+        auto* retagged = spawnClass(world, "DeusEx.Switch1", location);
+        auto* removed = spawnClass(world, "DeusEx.Switch1", location);
+        dx::actor::Tag(caller) = tag;
+        dx::actor::Tag(removed) = tag;
+        dx::UObject* added = nullptr;
+        mutateActorList = [&]() {
+            dx::actor::Tag(retagged) = tag;
+            world.destroy(removed);
+            added = spawnClass(world, "DeusEx.Switch1", location);
+            dx::actor::Tag(added) = tag;
+        };
+        Bytecode all;
+        all.native(304).object(caller->cls->superClass()).member(caller, "Target").byte(0x21).word(tag.index(), 4).end();
+        const auto visited = runIterator(caller, all);
+        mutateActorList = {};
+        CHECK(visited == std::vector<dx::UObject*>{ caller, retagged, added });
+        CHECK(dx::actor::Target(caller) == nullptr);
+        for (auto* actor : { caller, retagged, added }) {
+            if (actor) dx::actor::Tag(actor) = dx::Name();
+        }
+    }
+    dx::World::indexAllActors = originalOption;
+}
+#endif
+
 TEST_CASE("CycleActors Pawn index preserves order and cursor when the list changes inside the iterator", "[data]")
 {
     IslandWorld island;

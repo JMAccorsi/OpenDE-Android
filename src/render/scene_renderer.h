@@ -52,6 +52,7 @@ namespace dx {
         float mirrorOcclusionMs = 0;
         float mirrorSceneMs = 0;
         int mirrorViews = 0;
+        int mirrorBspMerges = 0;
         float actCandMs = 0;
         float actEmitMs = 0;
         float actVisibilityMs = 0;
@@ -62,6 +63,9 @@ namespace dx {
         float actDecalFlushMs = 0;
         BatchFlushStats actMeshFlush;
         float actWaitMs = 0;
+        float prewarmP1Ms = 0;
+        float prewarmP2Ms = 0;
+        float prewarmP3Ms = 0;
         float actTransMs = 0;
         float transSurfMs = 0;
         float transUpMs = 0;
@@ -128,10 +132,29 @@ namespace dx {
         void setRenderMode(RenderMode mode);
         void setBatchProfiling(bool enabled) { batchProfiling = enabled; }
         void setParallelMirrorActors(bool enabled) { parallelMirrorActors = enabled; }
+        void setParallelPrewarm(bool enabled) { parallelPrewarm = enabled; }
+        void setMirrorParallelPrewarm(bool enabled) { mirrorParallelPrewarm = enabled; }
+        void setParallelMeshEmit(bool enabled) { parallelMeshEmit = enabled; }
+        void setMoverMirrorSpans(bool enabled) { moverMirrorSpans = enabled; }
         void setParallelSkyActors(bool enabled) { parallelSkyActors = enabled; }
         void setSkyActorsWithLights(bool enabled) { skyActorsWithLights = enabled; }
+        void setLightScanPrefetch(bool enabled) { lightScanPrefetch = enabled; }
+        void setStaticLightShader(bool enabled) { device->setStaticLightShader(enabled); }
+        void setLitLightmapShader(bool enabled) { device->setLitLightmapShader(enabled); }
+        void setBakedLightmapShader(bool enabled) { device->setBakedLightmapShader(enabled); }
+        void setStreamRangeHint(bool enabled) { device->setStreamRangeHint(enabled); }
+#ifdef __ANDROID__
+        void setSequentialRangeIndices(bool enabled) { device->setSequentialRangeIndices(enabled); }
+#endif
+        void setGroupedLightUpload(bool enabled) { device->setGroupedLightUpload(enabled); }
+        void setActorMultiTexture(bool enabled) { actorMultiTexture = enabled && device->prepareActorTextures(); }
+        void setClippedActorTextures(bool enabled) { device->setClippedActorTextures(enabled); }
         void setMoverMirrorIndex(bool enabled) { useMoverMirrorIndex = enabled; }
         void setBspVisibilityCache(bool enabled) { bspVisibilityCache = enabled; }
+        void setBspRangeHint(bool enabled) { bspRangeHint = enabled; }
+        void setMirrorBspBatch(bool enabled) { mirrorBspBatch = enabled; }
+        void setDetailFast(bool enabled) { detailFast = enabled; }
+        void setMirrorFast(bool enabled) { mirrorFast = enabled; device->setMirrorFastShader(enabled); }
         void setDecalClipCache(bool enabled) { decalClipCache = enabled; }
         const RenderStats& stats() const { return frameStats; }
 
@@ -238,7 +261,15 @@ namespace dx {
             std::vector<Vector> occPoints;
             uint32_t vao = 0;
             uint32_t detailVao = 0;
+            struct NodeDetail {
+                int32_t first = -1;
+                int32_t count = 0;
+                int32_t surf = -1;
+                Vector bmin {};
+                Vector bmax {};
+            };
             std::vector<Vector> detailPoints;
+            std::vector<NodeDetail> nodeDetails;
             std::vector<Batch> batches;
             bool hasBackdrop = false;
             uint32_t mirrorVao = 0;
@@ -389,6 +420,7 @@ namespace dx {
             Vector prelitAmbient {};
             float prelitScaleGlow = 0;
             uint64_t prelitFrame = 0;
+            uint64_t workerGroupsFrame = 0;
         };
 
         struct BrushDrawCache {
@@ -450,7 +482,9 @@ namespace dx {
         void buildLevel(ULevel* level, const std::vector<UObject*>& actors);
         void drawLevelGeometry(const View& view, bool translucentPass, const std::function<void()>& afterGather = nullptr);
         void drawDetail(const Batch& batch, const View& view, int32_t onlyNode);
-        void drawBatch(const Batch& batch, const View& view, const int32_t* firsts, const int32_t* counts, int32_t ranges, int32_t onlyNode, uint32_t& uploadedLights, size_t prebakedByteOffset = 0, int32_t prebakedCount = 0);
+        uint32_t batchLightMask(const Batch& batch) const;
+        bool sameReflectedBatchState(const Batch& a, const Batch& b) const;
+        void drawBatch(const Batch& batch, const View& view, const int32_t* firsts, const int32_t* counts, int32_t ranges, int32_t onlyNode, uint32_t& uploadedLights, size_t prebakedByteOffset = 0, int32_t prebakedCount = 0, bool joined = false);
         void occludeView(View& view, const std::vector<ScreenSpan>* open);
         void gatherVisible(const View& view);
         bool drawMirrors(const View& view, const std::vector<UObject*>& actors);
@@ -463,6 +497,7 @@ namespace dx {
 
         void drawSky(const View& frame, const std::vector<UObject*>& actors, UObject* viewActor, const SkyActorSelection* selection = nullptr);
         void markMirror(const View& view, const MirrorSurface& mirror);
+        void markMirrors(const View& view, const MirrorSurface* const* mirrors, size_t count);
         void collectMoverMirrors(const std::vector<UObject*>& actors);
         void drawMoverMirrorDepth(const View& view);
         void collectVolumetrics(const View& view);
@@ -655,6 +690,7 @@ namespace dx {
             int32_t rangeCount = 0;
             size_t indexByteOffset = 0;
             int32_t indexCount = 0;
+            bool joined = false;
         };
         std::vector<PreparedBatch> scratchPreparedBatches;
         std::vector<int32_t> scratchAllFirsts;
@@ -715,6 +751,10 @@ namespace dx {
         RenderStats frameStats;
         bool batchProfiling = false;
         bool parallelMirrorActors = false;
+        bool parallelPrewarm = false;
+        bool mirrorParallelPrewarm = false;
+        bool parallelMeshEmit = false;
+        bool moverMirrorSpans = false;
 #ifdef __ANDROID__
         bool parallelSkyActors = true;
         bool skyActorsWithLights = true;
@@ -727,6 +767,13 @@ namespace dx {
         const std::vector<UObject*>* moverMirrorActorSource = nullptr;
         uint64_t moverMirrorActorVersion = 0;
         std::vector<UObject*> moverMirrorCandidates;
+        void drawDetailFastPass(const View& view, bool mirrorsActive);
+        bool bspRangeHint = false;
+        bool mirrorBspBatch = false;
+        bool detailFast = false;
+        bool mirrorFast = false;
+        bool actorMultiTexture = false;
+        bool lightScanPrefetch = false;
 #ifdef __ANDROID__
         bool bspVisibilityCache = true;
         bool decalClipCache = true;
@@ -749,6 +796,7 @@ namespace dx {
             void wait();
         };
         Worker worker;
+        Worker prewarmHelpers[2];
         bool proceduralAsyncActive = false;
     };
 }

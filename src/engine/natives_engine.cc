@@ -264,12 +264,41 @@ namespace dx {
             });
         }
 
+#ifdef __ANDROID__
+        template <typename Filter>
+        void indexedClassIterator(Frame& stack, UObject** out, UClass* cls, Filter filter)
+        {
+            size_t slot = 0;
+            vm::iterate(stack, [&]() {
+                // The script body may spawn, destroy or change the next actor.
+                while (World::current && slot < world().actors.size()) {
+                    size_t remaining = world().actors.size() - slot;
+                    size_t scanned = 0;
+                    UObject* a = world().nextCycledActor(cls, slot, remaining, scanned);
+                    if (!a) break;
+                    if (filter(a)) {
+                        *out = a;
+                        return true;
+                    }
+                }
+                *out = nullptr;
+                return false;
+            });
+        }
+#endif
+
         void nativeAllActors(UObject*, Frame& stack, void*)
         {
             UClass* cls = classParam(stack);
             UObject** out = vm::getRef<UObject*>(stack);
             Name tag = vm::getOpt<Name>(stack, Name());
             vm::finish(stack);
+#ifdef __ANDROID__
+            if (World::indexAllActors && cls) {
+                indexedClassIterator(stack, out, cls, [&](UObject* a) { return tag.none() || actor::Tag(a) == tag; });
+                return;
+            }
+#endif
             liveIterator(stack, out, [&](UObject* a) {
                 return matches(a, cls) && (tag.none() || actor::Tag(a) == tag);
             });
@@ -331,10 +360,17 @@ namespace dx {
             float radius = vm::get<float>(stack);
             Vector location = vm::getOpt<Vector>(stack, actor::Location(self));
             vm::finish(stack);
-            liveIterator(stack, out, [&](UObject* a) {
-                float reach = radius + actor::CollisionRadius(a);
-                return matches(a, cls) && (actor::Location(a) - location).sizeSquared() < reach * reach;
-            });
+            auto withinRadius = [&](UObject* a) {
+                const float reach = radius + actor::CollisionRadius(a);
+                return (actor::Location(a) - location).sizeSquared() < reach * reach;
+            };
+#ifdef __ANDROID__
+            if (World::indexRadiusActors && cls && cls != engineClasses().actor) {
+                indexedClassIterator(stack, out, cls, withinRadius);
+                return;
+            }
+#endif
+            liveIterator(stack, out, [&](UObject* a) { return matches(a, cls) && withinRadius(a); });
         }
 
         void nativeVisibleActors(UObject* self, Frame& stack, void*)

@@ -9,6 +9,7 @@
 #include "render/lighting.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -1689,6 +1690,29 @@ namespace dx {
         }
         if (!detailVertices.empty()) {
             levelData.detailVao = device->createStatic(detailVertices);
+            levelData.nodeDetails.assign(model->nodes.size(), {});
+            for (const Batch& batch : levelData.batches) {
+                for (const auto& [first, count, surfIndex, node] : batch.detailPolys) {
+                    if (node < 0 || static_cast<size_t>(node) >= levelData.nodeDetails.size() || count <= 0) {
+                        continue;
+                    }
+                    auto& nd = levelData.nodeDetails[static_cast<size_t>(node)];
+                    nd.first = first;
+                    nd.count = count;
+                    nd.surf = surfIndex;
+                    nd.bmin = levelData.detailPoints[static_cast<size_t>(first)];
+                    nd.bmax = nd.bmin;
+                    for (int32_t i = first + 1; i < first + count; ++i) {
+                        const Vector& p = levelData.detailPoints[static_cast<size_t>(i)];
+                        nd.bmin.x = std::min(nd.bmin.x, p.x);
+                        nd.bmin.y = std::min(nd.bmin.y, p.y);
+                        nd.bmin.z = std::min(nd.bmin.z, p.z);
+                        nd.bmax.x = std::max(nd.bmax.x, p.x);
+                        nd.bmax.y = std::max(nd.bmax.y, p.y);
+                        nd.bmax.z = std::max(nd.bmax.z, p.z);
+                    }
+                }
+            }
         }
         levelData.nodeEmitStart.assign(model->nodes.size() + 1, 0);
         for (const Batch& batch : levelData.batches) {
@@ -1852,7 +1876,7 @@ namespace dx {
             if (afterGather) {
                 afterGather();
             }
-            lightmaps.animate(levelData.model, static_cast<float>(time), static_cast<uint64_t>(lightFrameCount), [&](size_t surf, uint64_t zones) {
+            if (!mirrorFast || view.recursion == 0) lightmaps.animate(levelData.model, static_cast<float>(time), static_cast<uint64_t>(lightFrameCount), [&](size_t surf, uint64_t zones) {
                 return (view.zoneMask & zones) && levelData.surfStamp[surf] == visibleStamp;
             });
         }
@@ -1960,6 +1984,7 @@ namespace dx {
         }
 #ifdef __ANDROID__
         const bool flatMode = renderMode == RenderMode::ZonePortal || renderMode == RenderMode::BspCuts;
+        const bool joinReflected = mirrorBspBatch && view.mirrored && renderMode == RenderMode::Textured;
         scratchPreparedBatches.clear();
         scratchAllFirsts.clear();
         scratchAllCounts.clear();
@@ -1990,7 +2015,9 @@ namespace dx {
                     continue;
                 }
                 int32_t batchVerts = 0;
-                if (!flatMode && rangeCount > 1) {
+                const bool joinPrevious = joinReflected && !scratchPreparedBatches.empty() &&
+                    sameReflectedBatchState(levelData.batches[static_cast<size_t>(scratchPreparedBatches.back().batchIndex)], batch);
+                if (!flatMode && (rangeCount > 1 || joinPrevious)) {
                     for (int32_t r = 0; r < rangeCount; r++) {
                         const int32_t cnt = scratchAllCounts[static_cast<size_t>(rangeStart + r)];
                         if (cnt > 0) {
@@ -1999,7 +2026,20 @@ namespace dx {
                     }
                     totalPrebakedIndices += static_cast<size_t>(batchVerts);
                 }
-                scratchPreparedBatches.push_back({ index, rangeStart, rangeCount, 0, batchVerts });
+                if (joinPrevious) {
+                    PreparedBatch& previous = scratchPreparedBatches.back();
+                    if (previous.rangeCount == 1) {
+                        // This draw would have used glDrawArrays; include its indices too.
+                        previous.indexCount = scratchAllCounts[static_cast<size_t>(previous.rangeStart)];
+                        totalPrebakedIndices += static_cast<size_t>(previous.indexCount);
+                    }
+                    previous.rangeCount += rangeCount;
+                    previous.indexCount += batchVerts;
+                    previous.joined = true;
+                    ++frameStats.mirrorBspMerges;
+                } else {
+                    scratchPreparedBatches.push_back({ index, rangeStart, rangeCount, 0, batchVerts });
+                }
             }
         }
         bool prebakedReady = false;
@@ -2041,7 +2081,8 @@ namespace dx {
                     -1,
                     uploadedLights,
                     prebakedReady ? p.indexByteOffset : 0,
-                    prebakedReady ? p.indexCount : 0);
+                    prebakedReady ? p.indexCount : 0,
+                    p.joined);
             }
         }
 #else
@@ -2072,7 +2113,9 @@ namespace dx {
                     drawFog(batch, view, -1);
                 }
             }
-            if (levelData.detailVao) {
+            if (levelData.detailVao && detailFast && !levelData.nodeDetails.empty()) {
+                drawDetailFastPass(view, mirrorsActive);
+            } else if (levelData.detailVao) {
                 for (int32_t index : touchedBatches) {
                     const Batch& batch = levelData.batches[static_cast<size_t>(index)];
                     if (isTranslucentFlags(batch.polyFlags) || !(view.zoneMask & (1ull << (batch.zone & 63)))) {
@@ -2088,7 +2131,26 @@ namespace dx {
         device->setBlend(BlendMode::Opaque);
     }
 
-    void SceneRenderer::drawBatch(const Batch& batch, const View& view, const int32_t* firsts, const int32_t* counts, int32_t ranges, int32_t onlyNode, uint32_t& uploadedLights, size_t prebakedByteOffset, int32_t prebakedCount)
+    uint32_t SceneRenderer::batchLightMask(const Batch& batch) const
+    {
+        if ((batch.polyFlags & (PF_Unlit | PF_Modulated)) || dynamicLights.empty()) {
+            return 0;
+        }
+        return litMask(batch.boundsMin, batch.boundsMax, (batch.polyFlags & PF_SpecialLit) != 0);
+    }
+
+    bool SceneRenderer::sameReflectedBatchState(const Batch& a, const Batch& b) const
+    {
+        // Geometry, UVs, vertex lighting and winding are already baked into the VAO.
+        // Pan rates can vary by zone; the dynamic light selection can vary by bounds.
+        constexpr uint32_t panFlags = PF_AutoUPan | PF_AutoVPan;
+        constexpr uint32_t stateFlags = PF_TwoSided | PF_Masked | PF_FakeBackdrop | PF_SmallWavy | panFlags;
+        return (a.texture == b.texture || cachedMatrixTexture) && a.lightmapPage == b.lightmapPage &&
+            ((a.polyFlags ^ b.polyFlags) & stateFlags) == 0 && a.uSize == b.uSize && a.vSize == b.vSize &&
+            (!(a.polyFlags & panFlags) || a.zone == b.zone) && batchLightMask(a) == batchLightMask(b);
+    }
+
+    void SceneRenderer::drawBatch(const Batch& batch, const View& view, const int32_t* firsts, const int32_t* counts, int32_t ranges, int32_t onlyNode, uint32_t& uploadedLights, size_t prebakedByteOffset, int32_t prebakedCount, bool joined)
     {
         bool backdropMask = (batch.polyFlags & PF_FakeBackdrop) && levelData.hasBackdrop;
         UTexture* matrix = cachedMatrixTexture;
@@ -2099,7 +2161,7 @@ namespace dx {
         uint32_t textureId = info && !flat && renderMode != RenderMode::LightingOnly ? info->id : device->whiteTexture();
         int32_t extra = 0;
         bool batchUnlit = flat || (batch.polyFlags & (PF_Unlit | PF_Modulated)) != 0;
-        uint32_t lightMask = (batchUnlit || dynamicLights.empty()) ? 0u : litMask(batch.boundsMin, batch.boundsMax, (batch.polyFlags & PF_SpecialLit) != 0);
+        uint32_t lightMask = flat ? 0u : batchLightMask(batch);
         if (lightMask) {
             extra |= SHADER_Dynamic;
             if (lightMask != uploadedLights) {
@@ -2149,7 +2211,17 @@ namespace dx {
         device->bindTexture(textureId);
         auto emitDraw = [&]() {
             if (prebakedCount > 0 && !flat) {
-                device->drawStaticIndexed(geometry, prebakedByteOffset, prebakedCount);
+                int32_t firstVertex = bspRangeHint ? firsts[0] : -1;
+                int32_t lastVertex = bspRangeHint ? firsts[ranges - 1] + counts[ranges - 1] - 1 : -1;
+                if (joined && bspRangeHint) {
+                    // Individually sorted runs may start lower than the preceding batch.
+                    // Keep submission order (including equal-depth triangles) intact.
+                    for (int32_t r = 0; r < ranges; ++r) {
+                        firstVertex = std::min(firstVertex, firsts[r]);
+                        lastVertex = std::max(lastVertex, firsts[r] + counts[r] - 1);
+                    }
+                }
+                device->drawStaticIndexed(geometry, prebakedByteOffset, prebakedCount, firstVertex, lastVertex);
             } else {
                 device->drawStaticRanges(geometry, firsts, counts, ranges);
             }
@@ -2192,7 +2264,7 @@ namespace dx {
                 asyncCandidates = true;
                 worker.run([this, &actors, &view, viewActor, occlude]() {
                     gatherActorCandidates(actors, view, viewActor);
-                    if (view.recursion == 0) {
+                    if (view.recursion == 0 || (mirrorParallelPrewarm && parallelPrewarm && view.mirrored)) {
                         prepareAsyncActors(view, viewActor, occlude);
                     }
                 });
@@ -2314,12 +2386,304 @@ namespace dx {
         device->setDepthFunc(DepthFunc::LessEqual);
     }
 
+    void SceneRenderer::markMirrors(const View& view, const MirrorSurface* const* mirrors, size_t count)
+    {
+        DX_TRACE_SCOPE("DX_MirrorMask");
+        device->useShader();
+        device->setViewProj(view.viewProj);
+        applyClip(view);
+        device->setBlend(BlendMode::Opaque);
+        device->setFlags(0);
+        device->setDepthWrite(true);
+        {
+            DX_TRACE_SCOPE("DX_MirrorDepthClear");
+            device->clear(false, true, 0.0f);
+        }
+        device->setDepthTest(true);
+        device->setDepthFunc(DepthFunc::Always);
+        device->setDepthRange(1.0f, 1.0f);
+        device->setCulling(false);
+        device->setColorWrite(false);
+        for (size_t i = 0; i < count; ++i) {
+            const MirrorSurface& mirror = *mirrors[i];
+            if (mirror.vertices.empty()) {
+                device->drawStatic(levelData.mirrorVao, mirror.first, mirror.count);
+            } else {
+                device->draw(mirror.vertices, Primitive::Triangles);
+            }
+        }
+        device->setColorWrite(true);
+        device->setDepthRange(0.0f, 1.0f);
+        device->setDepthFunc(DepthFunc::LessEqual);
+    }
+
     bool SceneRenderer::drawMirrors(const View& view, const std::vector<UObject*>& actors)
     {
         if (view.recursion >= MaxFrameRecursion - 1) {
             return false;
         }
         bool drewAny = false;
+        if (mirrorFast) {
+            struct CoplanarGroup {
+                Vector normal;
+                float distance = 0.0f;
+                uint64_t zoneMask = 0;
+                bool hasMoving = false;
+                std::vector<const MirrorSurface*> surfaces;
+                std::vector<ScreenSpan> openSpans;
+            };
+            std::vector<CoplanarGroup> groups;
+            auto appendMoverHullSpans = [&](const MirrorSurface& mirror, std::vector<ScreenSpan>& out) -> bool {
+                if (mirror.hull.size() < 3 || view.spanWidth <= 0 || view.spanHeight <= 0) {
+                    return false;
+                }
+                std::vector<Vector> clipped;
+                clipped.reserve(mirror.hull.size() + 2);
+                const size_t n = mirror.hull.size();
+                for (size_t i = 0; i < n; ++i) {
+                    const Vector& a = mirror.hull[i];
+                    const Vector& b = mirror.hull[(i + 1) % n];
+                    const float da = (a - view.location).dot(view.axes.xAxis) - sceneNearPlane;
+                    const float db = (b - view.location).dot(view.axes.xAxis) - sceneNearPlane;
+                    if (da >= 0.0f) {
+                        clipped.push_back(a);
+                        if (db < 0.0f) {
+                            const float t = da / (da - db);
+                            clipped.push_back(a + (b - a) * t);
+                        }
+                    } else if (db >= 0.0f) {
+                        const float t = da / (da - db);
+                        clipped.push_back(a + (b - a) * t);
+                    }
+                }
+                if (clipped.size() < 3) {
+                    return true;
+                }
+                const float halfW = static_cast<float>(view.spanWidth) * 0.5f;
+                const float halfH = static_cast<float>(view.spanHeight) * 0.5f;
+                const float scaleX = halfW / view.tanHalfWidth;
+                const float scaleY = halfH / view.tanHalfHeight;
+                float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+                for (const Vector& p : clipped) {
+                    const Vector d = p - view.location;
+                    const float invZ = 1.0f / std::max(d.dot(view.axes.xAxis), sceneNearPlane);
+                    const float sx = halfW + d.dot(view.axes.yAxis) * scaleX * invZ;
+                    const float sy = halfH - d.dot(view.axes.zAxis) * scaleY * invZ;
+                    minX = std::min(minX, sx);
+                    maxX = std::max(maxX, sx);
+                    minY = std::min(minY, sy);
+                    maxY = std::max(maxY, sy);
+                }
+                const int32_t x0 = std::clamp(static_cast<int32_t>(std::floor(minX)) - 2, 0, view.spanWidth);
+                const int32_t x1 = std::clamp(static_cast<int32_t>(std::ceil(maxX)) + 2, 0, view.spanWidth);
+                const int32_t y0 = std::clamp(static_cast<int32_t>(std::floor(minY)) - 2, 0, view.spanHeight);
+                const int32_t y1 = std::clamp(static_cast<int32_t>(std::ceil(maxY)) + 2, 0, view.spanHeight);
+                if (x0 < x1 && y0 < y1) {
+                    out.reserve(out.size() + static_cast<size_t>(y1 - y0));
+                    for (int32_t y = y0; y < y1; ++y) {
+                        out.push_back(ScreenSpan { y, x0, x1 });
+                    }
+                }
+                return true;
+            };
+            const size_t staticCount = levelData.mirrors.size();
+            const size_t totalCount = staticCount + moverMirrors.size();
+            for (size_t mirrorIndex = 0; mirrorIndex < totalCount; ++mirrorIndex) {
+                const bool moving = mirrorIndex >= staticCount;
+                const MirrorSurface& mirror = moving ? moverMirrors[mirrorIndex - staticCount] : levelData.mirrors[mirrorIndex];
+                const std::vector<ScreenSpan>* open = moving ? nullptr : &view.visibility->mirrorSpans[mirrorIndex];
+                if (moving ? !inFrustum(view, mirror.center, mirror.radius) : open->empty()) {
+                    continue;
+                }
+                if (!(view.zoneMask & (1ull << (mirror.zone & 63)))) {
+                    continue;
+                }
+                const float side = mirror.normal.dot(view.location) - mirror.distance;
+                if (side < -1.0f && !(mirror.polyFlags & PF_TwoSided)) {
+                    continue;
+                }
+                const Vector normal = side >= 0 ? mirror.normal : -mirror.normal;
+                const float distance = side >= 0 ? mirror.distance : -mirror.distance;
+                CoplanarGroup* target = nullptr;
+                for (auto& g : groups) {
+                    if (g.normal.dot(normal) > 0.9999f && std::abs(g.distance - distance) < 0.25f) {
+                        target = &g;
+                        break;
+                    }
+                }
+                if (!target) {
+                    groups.push_back({ normal, distance, 0, false, {}, {} });
+                    target = &groups.back();
+                }
+                target->zoneMask |= visibleZones(mirror.zone);
+                target->surfaces.push_back(&mirror);
+                if (moving) {
+                    if (moverMirrorSpans) {
+                        if (!appendMoverHullSpans(mirror, target->openSpans)) {
+                            target->hasMoving = true;
+                        }
+                    } else {
+                        target->hasMoving = true;
+                    }
+                } else if (!target->hasMoving && open) {
+                    target->openSpans.insert(target->openSpans.end(), open->begin(), open->end());
+                }
+            }
+            for (auto& g : groups) {
+                if (moverMirrorSpans && !g.hasMoving && g.openSpans.empty()) {
+                    continue;
+                }
+                DX_TRACE_SCOPE("DX_MirrorView");
+                const Vector& normal = g.normal;
+                const float distance = g.distance;
+                auto reflect = [&](const Vector& direction) {
+                    return direction - normal * (2.0f * normal.dot(direction));
+                };
+                auto reflectPoint = [&](const Vector& point) {
+                    return point - normal * (2.0f * (normal.dot(point) - distance));
+                };
+                Coords axes;
+                axes.xAxis = reflect(view.axes.xAxis);
+                axes.yAxis = reflect(view.axes.yAxis);
+                axes.zAxis = reflect(view.axes.zAxis);
+                View child = makeView(reflectPoint(view.location), axes, view.fov, sceneNearPlane);
+                child.zoneMask = g.zoneMask;
+                child.recursion = view.recursion + 1;
+                child.mirrored = !view.mirrored;
+                child.fog = false;
+                child.clipPlanes[0] = { normal.x, normal.y, normal.z, -distance };
+                child.clipCount = 1;
+                auto pyramid = [&](const std::vector<Vector>& polygon) {
+                    std::vector<Plane> planes;
+                    if (polygon.size() < 3) {
+                        return planes;
+                    }
+                    Vector middle;
+                    for (const Vector& point : polygon) {
+                        middle += point;
+                    }
+                    middle = middle / static_cast<float>(polygon.size());
+                    for (size_t i = 0; i < polygon.size(); i++) {
+                        Vector a = polygon[i] - child.location;
+                        Vector b = polygon[(i + 1) % polygon.size()] - child.location;
+                        Vector edgeNormal = a.cross(b).normal();
+                        if (edgeNormal.dot(middle - child.location) < 0) {
+                            edgeNormal = -edgeNormal;
+                        }
+                        planes.push_back({ edgeNormal.x, edgeNormal.y, edgeNormal.z, -edgeNormal.dot(child.location) });
+                    }
+                    return planes;
+                };
+                if (!view.portal.empty()) {
+                    std::vector<Vector> inherited;
+                    for (const Vector& point : view.portal) {
+                        inherited.push_back(reflectPoint(point));
+                    }
+                    std::vector<Plane> planes = pyramid(inherited);
+                    if (child.clipCount + static_cast<int32_t>(planes.size()) <= 8) {
+                        for (const Plane& plane : planes) {
+                            child.clipPlanes[static_cast<size_t>(child.clipCount++)] = plane;
+                        }
+                    }
+                }
+                std::vector<Vector> combinedHull;
+                if (g.surfaces.size() == 1) {
+                    combinedHull = g.surfaces[0]->hull;
+                } else {
+                    Vector tangent = std::abs(normal.z) < 0.9f ? Vector { 0, 0, 1 }.cross(normal).normal() : Vector { 1, 0, 0 }.cross(normal).normal();
+                    Vector bitangent = normal.cross(tangent);
+                    std::vector<std::pair<std::pair<float, float>, Vector>> projected;
+                    for (const MirrorSurface* m : g.surfaces) {
+                        for (const Vector& point : m->hull) {
+                            projected.push_back({ { point.dot(tangent), point.dot(bitangent) }, point });
+                        }
+                    }
+                    std::sort(projected.begin(), projected.end(), [](const auto& a, const auto& b) {
+                        return a.first < b.first;
+                    });
+                    auto turn = [](const std::pair<float, float>& o, const std::pair<float, float>& a, const std::pair<float, float>& b) {
+                        return (a.first - o.first) * (b.second - o.second) - (a.second - o.second) * (b.first - o.first);
+                    };
+                    std::vector<size_t> chain;
+                    for (int pass = 0; pass < 2; pass++) {
+                        size_t start = chain.size();
+                        for (size_t k = 0; k < projected.size(); k++) {
+                            size_t i = pass == 0 ? k : projected.size() - 1 - k;
+                            while (chain.size() >= start + 2 && turn(projected[chain[chain.size() - 2]].first, projected[chain.back()].first, projected[i].first) <= 0.01f) {
+                                chain.pop_back();
+                            }
+                            chain.push_back(i);
+                        }
+                        if (!chain.empty()) {
+                            chain.pop_back();
+                        }
+                    }
+                    combinedHull.reserve(chain.size());
+                    for (size_t i : chain) {
+                        combinedHull.push_back(projected[i].second);
+                    }
+                }
+                child.cullPlanes = pyramid(combinedHull);
+                child.cullPlanes.push_back(child.clipPlanes[0]);
+                child.portal = combinedHull;
+                const std::vector<ScreenSpan>* openPtr = g.hasMoving ? nullptr : &g.openSpans;
+                const float occlusionStart = batchProfiling ? profNowMs() : 0.0f;
+                {
+                    DX_TRACE_SCOPE("DX_MirrorVisibility");
+                    occludeView(child, openPtr);
+                }
+                const float sceneStart = batchProfiling ? profNowMs() : 0.0f;
+                if (batchProfiling) {
+                    frameStats.mirrorOcclusionMs += sceneStart - occlusionStart;
+                    frameStats.mirrorViews++;
+                }
+                drawMirrors(child, actors);
+                const float contentStart = batchProfiling ? profNowMs() : 0.0f;
+                bool useScissor = false;
+                if (!g.hasMoving && !g.openSpans.empty() && view.recursion == 0 && view.spanWidth > 0 && view.spanHeight > 0 && frameWidth > 0 && frameHeight > 0) {
+                    int32_t minX = g.openSpans[0].x0;
+                    int32_t maxX = g.openSpans[0].x1;
+                    int32_t minY = g.openSpans[0].y;
+                    int32_t maxY = g.openSpans[0].y;
+                    for (const ScreenSpan& sp : g.openSpans) {
+                        minX = std::min(minX, sp.x0);
+                        maxX = std::max(maxX, sp.x1);
+                        minY = std::min(minY, sp.y);
+                        maxY = std::max(maxY, sp.y);
+                    }
+                    const float sx = static_cast<float>(frameWidth) / static_cast<float>(view.spanWidth);
+                    const float sy = static_cast<float>(frameHeight) / static_cast<float>(view.spanHeight);
+                    const int px0 = std::max(0, static_cast<int>(std::floor(static_cast<float>(minX - 2) * sx)));
+                    const int px1 = std::min(frameWidth, static_cast<int>(std::ceil(static_cast<float>(maxX + 2) * sx)));
+                    const int pyTop = std::max(0, static_cast<int>(std::floor(static_cast<float>(minY - 2) * sy)));
+                    const int pyBot = std::min(frameHeight, static_cast<int>(std::ceil(static_cast<float>(maxY + 3) * sy)));
+                    const int glW = px1 - px0;
+                    const int glH = pyBot - pyTop;
+                    if (glW > 0 && glH > 0 && (glW < frameWidth || glH < frameHeight)) {
+                        device->enableScissor(px0, frameHeight - pyBot, glW, glH);
+                        useScissor = true;
+                    }
+                }
+                if (levelData.hasBackdrop && child.visibility && !child.visibility->backdropSpans.empty()) {
+                    DX_TRACE_SCOPE("DX_MirrorSky");
+                    markMirrors(view, g.surfaces.data(), g.surfaces.size());
+                    drawSky(child, actors, nullptr);
+                }
+                markMirrors(view, g.surfaces.data(), g.surfaces.size());
+                {
+                    DX_TRACE_SCOPE("DX_MirrorScene");
+                    drawFrameContent(child, actors, nullptr, false);
+                }
+                if (useScissor) {
+                    device->disableScissor();
+                }
+                if (batchProfiling) {
+                    frameStats.mirrorSceneMs += profNowMs() - contentStart;
+                }
+                drewAny = true;
+            }
+            return drewAny;
+        }
         for (size_t mirrorIndex = 0; mirrorIndex < levelData.mirrors.size() + moverMirrors.size(); mirrorIndex++) {
             bool moving = mirrorIndex >= levelData.mirrors.size();
             const MirrorSurface& mirror = moving ? moverMirrors[mirrorIndex - levelData.mirrors.size()] : levelData.mirrors[mirrorIndex];
@@ -2792,6 +3156,168 @@ namespace dx {
         }
     }
 
+    void SceneRenderer::drawDetailFastPass(const View& view, bool mirrorsActive)
+    {
+        const Vector& forward = view.axes.xAxis;
+        const float maxForwardDist = view.location.dot(forward) + options.detailDistance;
+        const uint8_t* foggedFlags = levelData.fogged.data();
+        const uint64_t* fogFrames = levelData.fogFrame.data();
+        const size_t fogSize = levelData.fogFrame.size();
+        const Vector* pts = levelData.detailPoints.data();
+        const auto* nodeDetails = levelData.nodeDetails.data();
+        const size_t nodeDetailsSize = levelData.nodeDetails.size();
+
+        struct DetailPrepared {
+            int32_t batchIndex = 0;
+            int32_t rangeStart = 0;
+            int32_t rangeCount = 0;
+            size_t indexByteOffset = 0;
+            int32_t indexCount = 0;
+            int32_t firstVertex = 0;
+            int32_t lastVertex = 0;
+        };
+        std::vector<DetailPrepared> detailPrepared;
+        scratchAllFirsts.clear();
+        scratchAllCounts.clear();
+        size_t totalDetailIndices = 0;
+
+        for (int32_t index : touchedBatches) {
+            const Batch& batch = levelData.batches[static_cast<size_t>(index)];
+            if (!batch.detail || batch.detailPolys.empty()
+                || isTranslucentFlags(batch.polyFlags)
+                || !(view.zoneMask & (1ull << (batch.zone & 63)))
+                || (mirrorsActive && (batch.polyFlags & PF_Mirrored))) {
+                continue;
+            }
+            Vector nearest {
+                forward.x > 0 ? batch.boundsMin.x : batch.boundsMax.x,
+                forward.y > 0 ? batch.boundsMin.y : batch.boundsMax.y,
+                forward.z > 0 ? batch.boundsMin.z : batch.boundsMax.z
+            };
+            if ((nearest - view.location).dot(forward) >= options.detailDistance) {
+                continue;
+            }
+            const bool checkFog = batch.fogZone && view.fog && fogSize > 0;
+            const int32_t rangeStart = static_cast<int32_t>(scratchAllFirsts.size());
+            int32_t batchVerts = 0;
+            int32_t minVert = INT32_MAX;
+            int32_t maxVert = 0;
+            const auto& ranges = levelData.batchRanges[static_cast<size_t>(index)];
+            for (const auto& [rFirst, rCount, node] : ranges) {
+                (void)rFirst;
+                (void)rCount;
+                if (node < 0 || static_cast<size_t>(node) >= nodeDetailsSize) {
+                    continue;
+                }
+                const auto& nd = nodeDetails[static_cast<size_t>(node)];
+                if (nd.first < 0 || nd.count <= 0) {
+                    continue;
+                }
+                if (checkFog && static_cast<size_t>(nd.surf) < fogSize
+                    && fogFrames[static_cast<size_t>(nd.surf)] == fogStamp
+                    && foggedFlags[static_cast<size_t>(nd.surf)]) {
+                    continue;
+                }
+                Vector pNearest {
+                    forward.x > 0 ? nd.bmin.x : nd.bmax.x,
+                    forward.y > 0 ? nd.bmin.y : nd.bmax.y,
+                    forward.z > 0 ? nd.bmin.z : nd.bmax.z
+                };
+                if (pNearest.dot(forward) >= maxForwardDist) {
+                    continue;
+                }
+                bool near = false;
+                for (int32_t i = nd.first; i < nd.first + nd.count; ++i) {
+                    if (pts[static_cast<size_t>(i)].dot(forward) < maxForwardDist) {
+                        near = true;
+                        break;
+                    }
+                }
+                if (!near) {
+                    continue;
+                }
+                if (static_cast<int32_t>(scratchAllFirsts.size()) > rangeStart
+                    && scratchAllFirsts.back() + scratchAllCounts.back() == nd.first) {
+                    scratchAllCounts.back() += nd.count;
+                } else {
+                    scratchAllFirsts.push_back(nd.first);
+                    scratchAllCounts.push_back(nd.count);
+                }
+                batchVerts += nd.count;
+                minVert = std::min(minVert, nd.first);
+                maxVert = std::max(maxVert, nd.first + nd.count - 1);
+            }
+            const int32_t rangeCount = static_cast<int32_t>(scratchAllFirsts.size()) - rangeStart;
+            if (rangeCount <= 0) {
+                continue;
+            }
+            if (rangeCount > 1) {
+                totalDetailIndices += static_cast<size_t>(batchVerts);
+            }
+            detailPrepared.push_back({ index, rangeStart, rangeCount, 0, rangeCount > 1 ? batchVerts : 0, minVert, maxVert });
+        }
+
+        if (detailPrepared.empty()) {
+            return;
+        }
+
+        bool detailIndexedReady = false;
+        if (totalDetailIndices > 0) {
+            size_t baseByteOffset = 0;
+            if (uint32_t* mapped = device->beginStaticIndexUpload(levelData.detailVao, totalDetailIndices, baseByteOffset)) {
+                size_t cursor = 0;
+                for (auto& dp : detailPrepared) {
+                    if (dp.indexCount <= 0) {
+                        continue;
+                    }
+                    dp.indexByteOffset = baseByteOffset + cursor * sizeof(uint32_t);
+                    uint32_t* dst = mapped + cursor;
+                    for (int32_t r = 0; r < dp.rangeCount; ++r) {
+                        const uint32_t base = static_cast<uint32_t>(scratchAllFirsts[static_cast<size_t>(dp.rangeStart + r)]);
+                        const int32_t cnt = scratchAllCounts[static_cast<size_t>(dp.rangeStart + r)];
+                        for (int32_t j = 0; j < cnt; ++j) {
+                            *dst++ = base + static_cast<uint32_t>(j);
+                        }
+                    }
+                    cursor += static_cast<size_t>(dp.indexCount);
+                }
+                device->endStaticIndexUpload();
+                detailIndexedReady = true;
+            }
+        }
+
+        device->setBlend(BlendMode::Modulated);
+        device->setOcclusionSource(OcclusionSource::None);
+        device->setFlags(SHADER_Detail);
+        device->setPan(0, 0);
+        device->setEye(view.location, forward);
+        device->setPolygonOffset(true, -1.0f, -1.0f);
+        for (const auto& dp : detailPrepared) {
+            const Batch& batch = levelData.batches[static_cast<size_t>(dp.batchIndex)];
+            const GLTextureInfo* info = device->texture(device->animated(batch.detail));
+            if (!info) {
+                continue;
+            }
+            device->setCulling((batch.polyFlags & PF_TwoSided) == 0);
+            device->bindTexture(info->id);
+            if (detailIndexedReady && dp.indexCount > 0) {
+                device->drawStaticIndexed(
+                    levelData.detailVao,
+                    dp.indexByteOffset,
+                    dp.indexCount,
+                    bspRangeHint ? dp.firstVertex : 0,
+                    bspRangeHint ? dp.lastVertex : -1);
+            } else {
+                device->drawStaticRanges(
+                    levelData.detailVao,
+                    scratchAllFirsts.data() + dp.rangeStart,
+                    scratchAllCounts.data() + dp.rangeStart,
+                    dp.rangeCount);
+            }
+        }
+        device->setPolygonOffset(false, 0.0f, 0.0f);
+    }
+
     void SceneRenderer::drawDetail(const Batch& batch, const View& view, int32_t onlyNode)
     {
         if (!batch.detail || batch.detailPolys.empty() || !levelData.detailVao) {
@@ -3129,6 +3655,16 @@ namespace dx {
                     }
                 }
                 for (size_t i = firstDyn; i < actors.size(); i++) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+                    if (lightScanPrefetch && i + 12 < actors.size()) {
+                        __builtin_prefetch(actors[i + 12], 0, 1);
+                        UObject* ahead = actors[i + 6];
+                        if (ahead && ahead->data && !ahead->destroyed) {
+                            __builtin_prefetch(actor::Region(ahead), 0, 1);
+                            __builtin_prefetch(&actor::LightType(ahead), 0, 1);
+                        }
+                    }
+#endif
                     UObject* actor = actors[i];
                     if (actor && !actor->destroyed && actorZone(actor) == sky->zoneIndex) {
                         sky->actors.push_back(actor);
@@ -3852,7 +4388,9 @@ namespace dx {
         uint32_t lastLightmap = 0;
         uint32_t lastLightMask = 0;
         bool lastCull = false;
-        for (const BatchDraw& d : draws) {
+        size_t mergedDraws = 0;
+        for (size_t drawIndex = 0; drawIndex < draws.size(); ++drawIndex) {
+            const BatchDraw& d = draws[drawIndex];
             if (!d.extra.lightmap) {
                 if (!hasState || d.flags != lastFlags || lastShaderFlags != 0 || lastCull) {
                     applyBlend(d.flags | PF_TwoSided, 0);
@@ -3865,6 +4403,27 @@ namespace dx {
                     lastTexture = d.texture;
                 }
                 hasState = true;
+                if (actorMultiTexture && renderMode == RenderMode::Textured && !(d.flags & (PF_Modulated | PF_Translucent))) {
+                    int32_t firsts[4] = { d.first };
+                    uint32_t textures[4] = { d.texture };
+                    int32_t ranges = 1;
+                    int32_t vertices = d.count;
+                    for (size_t j = drawIndex + 1; j < draws.size() && ranges < 4; ++j) {
+                        const BatchDraw& next = draws[j];
+                        if (next.extra.lightmap || (next.flags & (PF_Modulated | PF_Translucent))
+                            || ((next.flags ^ d.flags) & PF_Masked) || next.first != d.first + vertices
+                            || vertices % 3 != 0) break;
+                        firsts[ranges] = next.first;
+                        textures[ranges++] = next.texture;
+                        vertices += next.count;
+                    }
+                    if (ranges > 1 && device->drawActorTextures(firsts, textures, ranges, vertices)) {
+                        const auto skipped = static_cast<size_t>(ranges - 1);
+                        drawIndex += skipped;
+                        mergedDraws += skipped;
+                        continue;
+                    }
+                }
                 device->drawRange(d.first, d.count);
                 continue;
             }
@@ -3905,7 +4464,7 @@ namespace dx {
             stats->uploadMs = submitStart - uploadStart;
             stats->submitMs = profNowMs() - submitStart;
         }
-        return static_cast<int>(draws.size());
+        return static_cast<int>(draws.size() - mergedDraws);
     }
 
     bool SceneRenderer::sameLights(const LightState& state) const
@@ -4047,6 +4606,13 @@ namespace dx {
             animState.blendFrames[slot] = actor::BlendAnimFrame(animSource, slot);
         }
         MeshDrawCache& cache = preResolvedCache ? *preResolvedCache : meshDrawCaches[{ actor, mesh, lightActor, view.recursion > 0 }];
+        if (parallelMeshEmit && cache.workerGroupsFrame == sceneFrame && !cache.groupsDirty) {
+            if (view.recursion == 0) {
+                frameStats.meshFast++;
+            }
+            appendGroups(cache.groups, meshBatches, true);
+            return;
+        }
         bool sameGeometry = cache.valid && sameVector(cache.transform.origin, transform.origin) && sameVector(cache.transform.x, transform.x) && sameVector(cache.transform.y, transform.y) && sameVector(cache.transform.z, transform.z) && cache.sequence == animState.sequence && cache.frame == animState.frame;
         for (int slot = 0; slot < 4 && sameGeometry; slot++) {
             sameGeometry = cache.blendSequences[slot] == animState.blendSequences[slot] && cache.blendFrames[slot] == animState.blendFrames[slot];
@@ -5503,6 +6069,612 @@ namespace dx {
         DX_TRACE_SCOPE("DX_ActorPrewarm");
         World* world = World::current;
         bool levelTicked = !world || world->level != levelData.level || world->frame > 0;
+        if (parallelPrewarm) {
+            const float p1Start = view.recursion == 0 ? profNowMs() : 0.0f;
+            struct PrewarmJob {
+                UObject* actor;
+                UMesh* mesh;
+                MeshDrawCache* cache;
+                MeshPoseCaches* poseCache;
+                const std::vector<MeshTriangle>* baseTriangles;
+                MeshTransform transform;
+                MeshAnimState animState;
+                Vector ambient;
+                float scaleGlow;
+                uint32_t actorFlags;
+                bool sameGeometry;
+                bool needLit;
+                float eyeLimit;
+                float clampedGlow;
+                uint8_t rawGlow;
+                bool unlitActor;
+                bool cacheable;
+                bool steadyLights;
+                bool canEmitGroups;
+            };
+            std::vector<PrewarmJob> jobs;
+            jobs.reserve(scratchCandidates.size());
+            std::vector<std::pair<UObject*, MeshDrawCache*>> pawnWeapons;
+
+            auto sameLightsFrom = [](const LightState& a, const LightState& b) -> bool {
+                if (a.actors.size() != b.actors.size()) {
+                    return false;
+                }
+                for (size_t i = 0; i < b.actors.size(); i++) {
+                    if (a.actors[i] != b.actors[i] || !sameVector(a.colors[i], b.colors[i]) || !samePrepared(a.prepared[i], b.prepared[i])) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            auto actorLightFromState = [](UObject* actor, const LightState& lightState, const Vector& point, const Vector& normal, const Vector& ambient, float scaleGlow, const Vector* eye) -> Vector {
+                Vector lit;
+                const Vector toPoint = eye ? point - *eye : Vector {};
+                const float pointSquared = eye ? toPoint.sizeSquared() : 0.0f;
+                const float specScale = (eye && pointSquared > 0.0f) ? (6.0f / pointSquared) : 0.0f;
+                const size_t lightCount = lightState.actors.size();
+                for (size_t i = 0; i < lightCount; i++) {
+                    if (lightState.actors[i] == actor) {
+                        continue;
+                    }
+                    const PreparedLight& prepared = lightState.prepared[i];
+                    const Vector delta = prepared.location - point;
+                    const float distSq = delta.sizeSquared();
+                    if (prepared.radius <= 0.0f || distSq >= prepared.radiusSquared || distSq <= 0.0f) {
+                        continue;
+                    }
+                    const float invDist = 1.0f / std::sqrt(distSq);
+                    const float distance = distSq * invDist;
+                    const float dn = delta.dot(normal);
+                    const float incidence = 1.0f + dn * invDist;
+                    float g = std::max(incidence * incidence - 1.5f, 0.0f);
+                    if (specScale > 0.0f) {
+                        const Vector reflected = delta - normal * (2.0f * dn);
+                        const float specular = reflected.dot(toPoint);
+                        if (specular > 0.0f) {
+                            g += specular * specular * specScale * (invDist * invDist);
+                        }
+                    }
+                    g *= 1.0f - distance * prepared.invRadius;
+                    if (g > 0.0f) {
+                        lit += lightState.colors[i] * g;
+                    }
+                }
+                Vector color = lit * (1.4f * scaleGlow) + ambient;
+                return { std::min(color.x, 1.0f), std::min(color.y, 1.0f), std::min(color.z, 1.0f) };
+            };
+
+            const float fovBias = static_cast<float>(std::tan(static_cast<double>(view.fov) * 0.008726646259971648));
+            const float resFactor = static_cast<float>(static_cast<double>(frameWidth) * 0.00109375 + 0.3);
+
+            for (UObject* actor : scratchCandidates) {
+                if (!actor || actor->destroyed || actor->hasClassBit(CLS_Decal)) {
+                    continue;
+                }
+                if (occlude && levelData.levelInfo && levelTicked && world && world->level == levelData.level && !occlusionUnconfirmed.count(actor) && actor->hasClassBit(CLS_Pawn) && actor != viewActor) {
+                    Vector target = actor::Location(actor);
+                    OcclusionState& los = occlusion[actor];
+                    if (los.losFrame == 0
+                        || (sceneFrame - los.losFrame) >= 6
+                        || (target - los.losPawnLoc).sizeSquared() > 16.0f
+                        || (view.location - los.losViewLoc).sizeSquared() > 16.0f) {
+                        float halfH = actor::CollisionHeight(actor) * 0.75f;
+                        bool visible = world->fastLineCheck(target, view.location);
+                        if (!visible && halfH > 1.0f) {
+                            visible = world->fastLineCheck(Vector { target.x, target.y, target.z + halfH }, view.location)
+                                || world->fastLineCheck(Vector { target.x, target.y, target.z - halfH }, view.location);
+                        }
+                        los.losPawnLoc = target;
+                        los.losViewLoc = view.location;
+                        los.losFrame = sceneFrame;
+                        los.losVisible = visible;
+                    }
+                }
+                if (actor::DrawType(actor) != DT_Mesh) {
+                    continue;
+                }
+                UObject* meshObject = actor::Mesh(actor);
+                if (!meshObject || !meshObject->loaded || !meshObject->data) {
+                    continue;
+                }
+                UMesh* mesh = cast<UMesh>(meshObject);
+                if (!mesh || mesh->frameVerts <= 0) {
+                    continue;
+                }
+                UObject* animSource = actor;
+                UObject* owner = actor::Owner(actor);
+                if (actor::bAnimByOwner(actor) && owner && owner->data) {
+                    animSource = owner;
+                }
+                const Vector location = actor::Location(actor);
+                const Vector prePivot = actor::PrePivot(actor);
+                const Rotator rot = actor::Rotation(actor);
+                const float drawScale = actor::DrawScale(actor);
+                MeshDrawCache& cache = meshDrawCaches[{ actor, mesh, actor, view.recursion > 0 }];
+                MeshTransform transform;
+                if (cache.valid && cache.hasRawTransform && sameVector(cache.rawLocation, location) && sameVector(cache.rawPrePivot, prePivot) && cache.rawRotation.pitch == rot.pitch && cache.rawRotation.yaw == rot.yaw && cache.rawRotation.roll == rot.roll && cache.rawDrawScale == drawScale) {
+                    transform = cache.transform;
+                } else {
+                    Coords rotation = rotationAxes(rot);
+                    transform.origin = location + prePivot;
+                    transform.x = rotation.xAxis * drawScale;
+                    transform.y = rotation.yAxis * drawScale;
+                    transform.z = rotation.zAxis * drawScale;
+                    cache.rawLocation = location;
+                    cache.rawPrePivot = prePivot;
+                    cache.rawRotation = rot;
+                    cache.rawDrawScale = drawScale;
+                    cache.hasRawTransform = true;
+                }
+                ULodMesh* lodMesh = cast<ULodMesh>(mesh);
+                if (lodMesh && !lodMesh->specialFaces.empty() && actor->hasClassBit(CLS_Pawn)) {
+                    pawnWeapons.push_back({ actor, &cache });
+                }
+
+                MeshAnimState animState;
+                animState.sequence = actor::AnimSequence(animSource);
+                animState.frame = actor::AnimFrame(animSource);
+                for (int slot = 0; slot < 4; slot++) {
+                    animState.blendSequences[slot] = actor::BlendAnimSequence(animSource, slot);
+                    animState.blendFrames[slot] = actor::BlendAnimFrame(animSource, slot);
+                }
+                bool sameGeometry = cache.valid && sameVector(cache.transform.origin, transform.origin) && sameVector(cache.transform.x, transform.x) && sameVector(cache.transform.y, transform.y) && sameVector(cache.transform.z, transform.z) && cache.sequence == animState.sequence && cache.frame == animState.frame;
+                for (int slot = 0; slot < 4 && sameGeometry; slot++) {
+                    sameGeometry = cache.blendSequences[slot] == animState.blendSequences[slot] && cache.blendFrames[slot] == animState.blendFrames[slot];
+                }
+                if (!sameGeometry && cache.valid && !cache.groups.empty() && view.recursion == 0) {
+                    const float distSq = (transform.origin - view.location).sizeSquared();
+                    if (distSq > 900.0f * 900.0f) {
+                        const float moveSq = (cache.transform.origin - transform.origin).sizeSquared();
+                        if (moveSq < 16.0f) {
+                            const uint64_t animMask = distSq > 1600.0f * 1600.0f ? 3u : 1u;
+                            if (((sceneFrame + actor->handle) & animMask) != 0) {
+                                sameGeometry = true;
+                            }
+                        }
+                    }
+                }
+                float eyeLimit = cache.hasEnvironment ? 4.0f : std::max(100.0f, (transform.origin - view.location).sizeSquared() * 0.004f);
+                const uint64_t cacheAge = sceneFrame - cache.lastFullFrame;
+                const uint64_t staggerMask = cache.steadyLights ? 63u : 15u;
+                const bool staggerValid = cacheAge == 0 || (cacheAge <= staggerMask && ((sceneFrame + actor->handle) & staggerMask) != 0);
+                if (sameGeometry && !cache.groupsDirty && cache.cacheable && !cache.hasAnimatedSkin &&
+                    staggerValid &&
+                    (cache.eye - view.location).sizeSquared() <= eyeLimit &&
+                    actor::AmbientGlow(actor) == cache.rawGlow &&
+                    actor::ScaleGlow(actor) == cache.scaleGlow &&
+                    (actor::bUnlit(actor) != 0) == cache.unlitActor &&
+                    actor::Style(actor) == cache.rawStyle &&
+                    actor::Skin(actor) == cache.rawSkin &&
+                    actor::Texture(actor) == cache.rawTexture &&
+                    !cachedMatrixTexture) {
+                    bool dynNear = false;
+                    for (const DynamicLight& dl : dynamicLights) {
+                        float reach = dl.radius + cache.sphereRadius + 64.0f;
+                        if ((dl.location - cache.sphereCenter).sizeSquared() < reach * reach) {
+                            dynNear = true;
+                            break;
+                        }
+                    }
+                    if (!dynNear) {
+                        continue;
+                    }
+                }
+
+                MeshPoseCaches* poseCache = &poseCaches[{ animSource, mesh }];
+                bool sharedPose = false;
+                for (const PrewarmJob& existing : jobs) {
+                    if (existing.poseCache == poseCache) {
+                        sharedPose = true;
+                        break;
+                    }
+                }
+                if (sharedPose) {
+                    prewarmMesh(actor, actor, mesh, animSource, transform, view, &cache);
+                    continue;
+                }
+                const std::vector<MeshTriangle>* baseTriangles = &meshTriangles(mesh);
+
+                selectActorLights(actor);
+                storeLights(cache.workerLights);
+                cache.workerLightsFrame = sceneFrame;
+
+                UObject* zone = zoneForActor(actor);
+                Vector ambient = zoneAmbient(zone);
+                uint8_t glow = actor::AmbientGlow(actor);
+                float glowAmount = glow == 255 ? static_cast<float>(0.25 + 0.2 * std::sin(8.0 * currentTime)) : static_cast<float>(glow) / 255.0f;
+                ambient += Vector { glowAmount, glowAmount, glowAmount };
+                float scaleGlow = actor::ScaleGlow(actor);
+                bool unlitActor = actor::bUnlit(actor) != 0;
+                uint32_t actorFlags = styleFlags(actor);
+                float clampedGlow = std::clamp(0.5f * scaleGlow + static_cast<float>(glow) / 256.0f, 0.0f, 1.0f);
+                const bool needLit = !unlitActor && !(actorFlags & PF_Modulated);
+
+                bool cacheable = glow != 255;
+                bool steadyLights = cacheable;
+                for (size_t i = 0; i < actorLightPrepared.size(); i++) {
+                    if (timeDependentEffect(actorLightPrepared[i].effect)) {
+                        cacheable = false;
+                        steadyLights = false;
+                    }
+                    if (steadyLights) {
+                        UObject* light = actorLights[i];
+                        if (!actor::bStatic(light) || actor::LightType(light) > 1 || actor::SpecialTag(light) < 254 || lightEffectSpatialDynamic(actorLightPrepared[i].effect)) {
+                            steadyLights = false;
+                        }
+                    }
+                }
+                if (steadyLights) {
+                    auto sendersIt = actorLightCache.find(actor);
+                    if (sendersIt != actorLightCache.end() && sendersIt->second.size() != actorLights.size()) {
+                        steadyLights = false;
+                    }
+                }
+                const bool fogged = view.fog && !volumetrics.empty();
+                const size_t minSlots = std::max<size_t>(mesh->textures.size(), 8) + 1;
+                const bool canEmitGroups = parallelMeshEmit
+                    && !fogged
+                    && cache.valid
+                    && !cache.hasAnimatedSkin
+                    && !cachedMatrixTexture
+                    && cache.slotInfo.size() >= minSlots
+                    && cache.slotFlags.size() == cache.slotInfo.size()
+                    && actor::Skin(actor) == cache.rawSkin
+                    && actor::Texture(actor) == cache.rawTexture
+                    && actor::Style(actor) == cache.rawStyle
+                    && unlitActor == cache.unlitActor;
+
+                jobs.push_back({ actor, mesh, &cache, poseCache, baseTriangles, transform, animState, ambient, scaleGlow, actorFlags, sameGeometry, needLit, eyeLimit, clampedGlow, glow, unlitActor, cacheable, steadyLights, canEmitGroups });
+            }
+
+            const float p2Start = view.recursion == 0 ? profNowMs() : 0.0f;
+            if (!jobs.empty()) {
+                std::atomic<size_t> nextJob { 0 };
+                auto runWorkerLoop = [&]() {
+                    static thread_local std::vector<MeshTriangle> tlLodTriangles;
+                    static thread_local std::vector<float> tlLodAlphas;
+                    static thread_local std::vector<Vector> tlPose;
+                    static thread_local std::vector<Vector> tlNormals;
+                    static thread_local std::vector<Vector> tlWorld;
+                    static thread_local std::vector<Vector> tlWorldNormals;
+
+                    static thread_local std::vector<EmittedGroup> tlOldGroups;
+                    static thread_local std::vector<size_t> tlSlotGroups;
+                    static thread_local std::vector<Vector> tlLit;
+                    static thread_local std::vector<uint8_t> tlLitDone;
+
+                    for (size_t idx = nextJob.fetch_add(1, std::memory_order_relaxed); idx < jobs.size(); idx = nextJob.fetch_add(1, std::memory_order_relaxed)) {
+                        const PrewarmJob& job = jobs[idx];
+                        UObject* actor = job.actor;
+                        UMesh* mesh = job.mesh;
+                        MeshDrawCache& cache = *job.cache;
+                        bool sameGeometry = job.sameGeometry;
+
+                        ULodMesh* lodMesh = cast<ULodMesh>(mesh);
+                        bool doLod = lodMesh && lodMesh->lodStrength != 0.0f && !lodMesh->collapsePointThus.empty();
+                        bool doMorph = false;
+                        float targetSubset = -1;
+                        int32_t vertexSubset = 0;
+                        int32_t nonMorph = 0;
+                        if (doLod) {
+                            int32_t modelVerts = static_cast<int32_t>(lodMesh->modelVerts);
+                            doMorph = lodMesh->lodMorph > 0.0f;
+                            float meshVertLod = static_cast<float>(lodMesh->modelVerts) * 0.003f + 0.25f;
+                            float z = (actor::Location(actor) - view.location).dot(view.axes.xAxis);
+                            float dist = std::max(z - lodMesh->lodZDisplace, 1.0f);
+                            float den = 0.25f * lodMesh->lodStrength * dist * meshVertLod * fovBias;
+                            float num = lodMesh->meshScaleMax * actor::DrawScale(actor) * actor::LODBias(actor) * resFactor * 430.0f;
+                            float target = num / den * static_cast<float>(modelVerts);
+                            targetSubset = std::max(static_cast<float>(lodMesh->lodMinVerts), target);
+                            vertexSubset = std::min(static_cast<int32_t>(std::nearbyint(targetSubset)), modelVerts);
+                            if (doMorph) {
+                                nonMorph = static_cast<int32_t>(std::nearbyint((1.0f - lodMesh->lodMorph) * targetSubset));
+                                if (nonMorph >= vertexSubset) {
+                                    doMorph = false;
+                                }
+                            }
+                            if (!doMorph && vertexSubset >= modelVerts) {
+                                targetSubset = -1;
+                            }
+                        }
+                        if (cache.lodTarget != targetSubset) {
+                            sameGeometry = false;
+                        }
+                        const std::vector<MeshTriangle>* triangleSource = job.baseTriangles;
+                        if (!sameGeometry) {
+                            int32_t requested = lodMesh && doLod ? vertexSubset + static_cast<int32_t>(lodMesh->specialVerts) : mesh->frameVerts;
+                            int32_t returned = mesh->animatedPose(job.animState, *job.poseCache, tlPose, requested);
+                            if (lodMesh && doLod) {
+                                vertexSubset = std::max(returned - static_cast<int32_t>(lodMesh->specialVerts), 0);
+                                if (doMorph && nonMorph >= vertexSubset) {
+                                    doMorph = false;
+                                }
+                                if (vertexSubset >= static_cast<int32_t>(lodMesh->modelVerts)) {
+                                    doLod = false;
+                                    targetSubset = -1;
+                                }
+                            }
+                            bool reusedLodTriangles = false;
+                            if (doLod) {
+                                tlLodAlphas.assign(lodMesh->modelVerts, 0.0f);
+                                if (doMorph) {
+                                    float inverse = 1.0f / (targetSubset * lodMesh->lodMorph);
+                                    for (int32_t i = vertexSubset - 1; i > nonMorph; i--) {
+                                        float alpha = std::min(1.0f, static_cast<float>(i - nonMorph) * inverse);
+                                        int32_t target = static_cast<size_t>(i) < lodMesh->collapsePointThus.size() ? lodMesh->collapsePointThus[static_cast<size_t>(i)] : 0;
+                                        size_t from = static_cast<size_t>(lodMesh->poseVertex(i));
+                                        size_t to = static_cast<size_t>(lodMesh->poseVertex(target));
+                                        if (target > 0 && from < tlPose.size() && to < tlPose.size()) {
+                                            tlPose[from] += (tlPose[to] - tlPose[from]) * alpha;
+                                        } else {
+                                            alpha = 0.0f;
+                                        }
+                                        tlLodAlphas[static_cast<size_t>(i)] = alpha;
+                                    }
+                                }
+                                if (cache.valid && cache.lodTriangles && cache.lodTarget == targetSubset && cache.lodVertexSubset == vertexSubset && cache.lodNonMorph == nonMorph && cache.lodMorph == doMorph) {
+                                    triangleSource = &cache.triangles;
+                                    reusedLodTriangles = true;
+                                } else {
+                                    lodMesh->lodTriangles(vertexSubset, doMorph, nonMorph, tlLodAlphas, tlLodTriangles);
+                                    triangleSource = &tlLodTriangles;
+                                }
+                            }
+                            tlNormals.assign(tlPose.size(), Vector {});
+                            for (const MeshTriangle& triangle : *triangleSource) {
+                                if (static_cast<size_t>(triangle.vertex[0]) >= tlPose.size() || static_cast<size_t>(triangle.vertex[1]) >= tlPose.size() || static_cast<size_t>(triangle.vertex[2]) >= tlPose.size()) {
+                                    continue;
+                                }
+                                const Vector& a = tlPose[static_cast<size_t>(triangle.vertex[0])];
+                                const Vector& b = tlPose[static_cast<size_t>(triangle.vertex[1])];
+                                const Vector& c = tlPose[static_cast<size_t>(triangle.vertex[2])];
+                                Vector normal = (b - a).cross(c - a);
+                                for (int i = 0; i < 3; i++) {
+                                    tlNormals[static_cast<size_t>(triangle.vertex[i])] += normal;
+                                }
+                            }
+                            tlWorld.resize(tlPose.size());
+                            tlWorldNormals.resize(tlPose.size());
+                            for (size_t i = 0; i < tlPose.size(); i++) {
+                                tlWorld[i] = job.transform.origin + job.transform.x * tlPose[i].x + job.transform.y * tlPose[i].y + job.transform.z * tlPose[i].z;
+                                tlWorldNormals[i] = (job.transform.x * tlNormals[i].x + job.transform.y * tlNormals[i].y + job.transform.z * tlNormals[i].z).normal();
+                            }
+                            boundingSphere(tlWorld, cache.sphereCenter, cache.sphereRadius);
+                            cache.valid = true;
+                            cache.transform = job.transform;
+                            cache.sequence = job.animState.sequence;
+                            cache.frame = job.animState.frame;
+                            for (int slot = 0; slot < 4; slot++) {
+                                cache.blendSequences[slot] = job.animState.blendSequences[slot];
+                                cache.blendFrames[slot] = job.animState.blendFrames[slot];
+                            }
+                            cache.lodTarget = targetSubset;
+                            cache.lodVertexSubset = vertexSubset;
+                            cache.lodNonMorph = nonMorph;
+                            cache.lodMorph = doMorph;
+                            cache.world.swap(tlWorld);
+                            cache.worldNormals.swap(tlWorldNormals);
+                            cache.lodTriangles = doLod;
+                            if (doLod && !reusedLodTriangles) {
+                                cache.triangles.swap(tlLodTriangles);
+                            }
+                            cache.groupsDirty = true;
+                        }
+                        if (job.needLit && !(sameGeometry && !cache.groupsDirty && cache.cacheable && (cache.eye - view.location).sizeSquared() <= job.eyeLimit && cache.actorFlags == job.actorFlags && !cache.unlitActor && cache.scaleGlow == job.scaleGlow && cache.glowScale == job.clampedGlow && sameVector(cache.ambient, job.ambient) && sameLightsFrom(cache.lights, cache.workerLights))) {
+                            triangleSource = cache.lodTriangles ? &cache.triangles : job.baseTriangles;
+                            const std::vector<Vector>& meshWorld = cache.world;
+                            const std::vector<Vector>& meshNormals = cache.worldNormals;
+                            cache.prelit.resize(meshWorld.size());
+                            cache.prelitDone.assign(meshWorld.size(), 0);
+                            for (const MeshTriangle& triangle : *triangleSource) {
+                                uint32_t flags = triangle.polyFlags | job.actorFlags;
+                                if (flags & (PF_Invisible | PF_Unlit | PF_Modulated)) {
+                                    continue;
+                                }
+                                for (int i = 0; i < 3; i++) {
+                                    size_t index = static_cast<size_t>(triangle.vertex[i]);
+                                    if (index >= meshWorld.size()) {
+                                        break;
+                                    }
+                                    if (!cache.prelitDone[index]) {
+                                        cache.prelit[index] = actorLightFromState(actor, cache.workerLights, meshWorld[index], meshNormals[index], job.ambient, job.scaleGlow, &view.location);
+                                        cache.prelitDone[index] = 1;
+                                    }
+                                }
+                            }
+                            cache.prelitAmbient = job.ambient;
+                            cache.prelitScaleGlow = job.scaleGlow;
+                            cache.prelitFrame = sceneFrame;
+                        }
+                        if (!job.canEmitGroups) {
+                            continue;
+                        }
+                        if (sameGeometry && !cache.groupsDirty && cache.cacheable && (cache.eye - view.location).sizeSquared() <= job.eyeLimit && cache.actorFlags == job.actorFlags && cache.unlitActor == job.unlitActor && cache.scaleGlow == job.scaleGlow && cache.glowScale == job.clampedGlow && sameVector(cache.ambient, job.ambient) && sameLightsFrom(cache.lights, cache.workerLights)) {
+                            cache.lastFullFrame = sceneFrame;
+                            cache.rawGlow = job.rawGlow;
+                            cache.workerGroupsFrame = sceneFrame;
+                            continue;
+                        }
+                        triangleSource = cache.lodTriangles ? &cache.triangles : job.baseTriangles;
+                        const std::vector<Vector>& meshWorld = cache.world;
+                        const std::vector<Vector>& meshNormals = cache.worldNormals;
+                        const size_t slotCount = cache.slotInfo.size();
+                        const size_t environmentSlot = slotCount - 1;
+                        bool hasEnvironment = false;
+                        cache.cacheable = job.cacheable;
+                        cache.actorFlags = job.actorFlags;
+                        cache.unlitActor = job.unlitActor;
+                        cache.scaleGlow = job.scaleGlow;
+                        cache.glowScale = job.clampedGlow;
+                        cache.ambient = job.ambient;
+                        cache.eye = view.location;
+                        cache.lights = cache.workerLights;
+                        tlOldGroups.clear();
+                        tlOldGroups.swap(cache.groups);
+                        size_t recycledIndex = 0;
+                        tlSlotGroups.assign(slotCount * 4, 0);
+                        tlLit.resize(meshWorld.size());
+                        tlLitDone.assign(meshWorld.size(), 0);
+                        const bool usePrelit = cache.prelitFrame == sceneFrame
+                            && sameVector(cache.prelitAmbient, job.ambient)
+                            && cache.prelitScaleGlow == job.scaleGlow
+                            && cache.prelit.size() == meshWorld.size()
+                            && cache.prelitDone.size() == meshWorld.size();
+                        for (const MeshTriangle& triangle : *triangleSource) {
+                            uint32_t flags = triangle.polyFlags | job.actorFlags;
+                            if (flags & PF_Invisible) {
+                                continue;
+                            }
+                            if (triangle.textureIndex < 0 || static_cast<size_t>(triangle.textureIndex) >= environmentSlot) {
+                                continue;
+                            }
+                            size_t slot = static_cast<size_t>(triangle.textureIndex);
+                            if ((flags & PF_Environment) || !cache.slotInfo[slot]) {
+                                slot = environmentSlot;
+                            }
+                            const GLTextureInfo* info = cache.slotInfo[slot];
+                            if (!info) {
+                                continue;
+                            }
+                            flags |= cache.slotFlags[slot];
+                            if (flags & PF_Environment) {
+                                hasEnvironment = true;
+                            }
+                            bool translucent = isTranslucentFlags(flags);
+                            bool unlit = job.unlitActor || (flags & PF_Unlit);
+                            uint32_t mode = (flags & PF_Translucent) ? 1u : ((flags & PF_Modulated) ? 2u : ((flags & PF_Masked) ? 3u : 0u));
+                            size_t& groupNumber = tlSlotGroups[slot * 4 + mode];
+                            if (!groupNumber) {
+                                EmittedGroup group;
+                                if (recycledIndex < tlOldGroups.size()) {
+                                    group.vertices.swap(tlOldGroups[recycledIndex++].vertices);
+                                    group.vertices.clear();
+                                }
+                                group.key = (static_cast<uint64_t>(info->id) << 8) | mode;
+                                group.flags = flags & (PF_Translucent | PF_Modulated | PF_Masked);
+                                group.texture = info->id;
+                                group.translucent = translucent;
+                                cache.groups.push_back(std::move(group));
+                                groupNumber = cache.groups.size();
+                            }
+                            std::vector<GLVertex>& out = cache.groups[groupNumber - 1].vertices;
+                            for (int i = 0; i < 3; i++) {
+                                size_t index = static_cast<size_t>(triangle.vertex[i]);
+                                if (index >= meshWorld.size()) {
+                                    break;
+                                }
+                                if (!unlit && !(flags & PF_Modulated) && !tlLitDone[index]) {
+                                    if (usePrelit && cache.prelitDone[index]) {
+                                        tlLit[index] = cache.prelit[index];
+                                    } else {
+                                        tlLit[index] = actorLightFromState(actor, cache.workerLights, meshWorld[index], meshNormals[index], job.ambient, job.scaleGlow, &view.location);
+                                    }
+                                    tlLitDone[index] = 1;
+                                }
+                                GLVertex vertex;
+                                vertex.x = meshWorld[index].x;
+                                vertex.y = meshWorld[index].y;
+                                vertex.z = meshWorld[index].z;
+                                vertex.u = triangle.u[i] / 256.0f;
+                                vertex.v = triangle.v[i] / 256.0f;
+                                if (flags & PF_Environment) {
+                                    environmentCoords(meshWorld[index] - view.location, meshNormals[index], vertex.u, vertex.v);
+                                }
+                                Vector color = unlit ? Vector { job.clampedGlow, job.clampedGlow, job.clampedGlow } : tlLit[index];
+                                if (flags & PF_Modulated) {
+                                    color = { 1, 1, 1 };
+                                }
+                                vertex.setColor(color.x, color.y, color.z);
+                                out.push_back(vertex);
+                            }
+                        }
+                        cache.cacheable = job.cacheable;
+                        cache.hasEnvironment = hasEnvironment;
+                        cache.steadyLights = job.steadyLights && job.cacheable;
+                        cache.lastFullFrame = sceneFrame;
+                        cache.rawGlow = job.rawGlow;
+                        cache.groupsDirty = false;
+                        cache.workerGroupsFrame = sceneFrame;
+                    }
+                };
+
+                if (jobs.size() >= 3) {
+                    prewarmHelpers[0].run(runWorkerLoop);
+                    prewarmHelpers[1].run(runWorkerLoop);
+                    runWorkerLoop();
+                    prewarmHelpers[0].wait();
+                    prewarmHelpers[1].wait();
+                } else if (jobs.size() == 2) {
+                    prewarmHelpers[0].run(runWorkerLoop);
+                    runWorkerLoop();
+                    prewarmHelpers[0].wait();
+                } else {
+                    runWorkerLoop();
+                }
+            }
+
+            const float p3Start = view.recursion == 0 ? profNowMs() : 0.0f;
+            struct PrewarmTimingCommit {
+                bool active;
+                float p1Start, p2Start, p3Start;
+                RenderStats& stats;
+                ~PrewarmTimingCommit()
+                {
+                    if (active) {
+                        const float pEnd = profNowMs();
+                        stats.prewarmP1Ms = p2Start - p1Start;
+                        stats.prewarmP2Ms = p3Start - p2Start;
+                        stats.prewarmP3Ms = pEnd - p3Start;
+                    }
+                }
+            } prewarmTimingCommit { view.recursion == 0, p1Start, p2Start, p3Start, frameStats };
+            for (const auto& pw : pawnWeapons) {
+                UObject* actor = pw.first;
+                MeshDrawCache& actorCache = *pw.second;
+                ULodMesh* lodMesh = cast<ULodMesh>(actor::Mesh(actor));
+                UObject* weapon = pawn::Weapon(actor);
+                if (lodMesh && !lodMesh->specialFaces.empty() && weapon && weapon->data && !weapon->destroyed) {
+                    UObject* weaponMeshObject = inventory::ThirdPersonMesh(weapon);
+                    if (weaponMeshObject && weaponMeshObject->loaded && weaponMeshObject->data) {
+                        UMesh* weaponMesh = cast<UMesh>(weaponMeshObject);
+                        if (weaponMesh && weaponMesh->frameVerts > 0) {
+                            const std::vector<Vector>& attachWorld = actorCache.world;
+                            const MeshFace& face = lodMesh->specialFaces.front();
+                            Vector corners[3];
+                            bool validAttach = true;
+                            for (int i = 0; i < 3; i++) {
+                                size_t index = face.wedge[i];
+                                if (!lodMesh->remapAnimVerts.empty() && index < lodMesh->remapAnimVerts.size()) {
+                                    index = lodMesh->remapAnimVerts[index];
+                                }
+                                if (index >= attachWorld.size()) {
+                                    validAttach = false;
+                                    break;
+                                }
+                                corners[i] = attachWorld[index];
+                            }
+                            if (validAttach) {
+                                float scale = inventory::ThirdPersonScale(weapon);
+                                if (scale <= 0) {
+                                    scale = 1;
+                                }
+                                Vector axisX = (corners[1] - corners[0]).normal();
+                                Vector axisY = axisX.cross(corners[2] - corners[0]).normal();
+                                Vector axisZ = axisX.cross(axisY).normal();
+                                MeshTransform attach;
+                                attach.origin = (corners[0] + corners[2]) * 0.5f;
+                                attach.x = axisX * scale;
+                                attach.y = axisY * scale;
+                                attach.z = axisZ * scale;
+                                prewarmMesh(weapon, actor, weaponMesh, weapon, attach, view, nullptr);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for (UObject* actor : scratchCandidates) {
             if (!actor || actor->destroyed || actor->hasClassBit(CLS_Decal)) {
                 continue;

@@ -1910,6 +1910,130 @@ namespace dx {
             }
         }
 
+        UObject* instigatorToPawnHelper(UObject* self, UObject* eventActor)
+        {
+            static UClass* decoClass = nullptr;
+            static UClass* projClass = nullptr;
+            static bool classesResolved = false;
+            if (!classesResolved) {
+                decoClass = objects::findClass("DeusEx.DeusExDecoration");
+                projClass = objects::findClass("DeusEx.DeusExProjectile");
+                classesResolved = true;
+            }
+
+            if (eventActor) {
+                if (engineClasses().inventory && eventActor->isA(engineClasses().inventory)) {
+                    if (UObject* owner = actor::Owner(eventActor)) {
+                        eventActor = owner;
+                    }
+                } else if (decoClass && eventActor->isA(decoClass)) {
+                    eventActor = World::current ? World::current->player() : nullptr;
+                } else if (projClass && eventActor->isA(projClass)) {
+                    eventActor = actor::Instigator(eventActor);
+                }
+            }
+
+            if (eventActor && isPawn(eventActor) && eventActor != self) {
+                return eventActor;
+            }
+            return nullptr;
+        }
+
+        void nativeInstigatorToPawn(UObject* self, Frame& stack, void* result)
+        {
+            UObject* eventActor = vm::get<UObject*>(stack);
+            vm::finish(stack);
+            vm::ret<UObject*>(result, instigatorToPawnHelper(self, eventActor));
+        }
+
+        void nativeDistressScore(UObject* self, Frame& stack, void* result)
+        {
+            UObject* receiver = vm::get<UObject*>(stack);
+            (void)receiver;
+            UObject* sender = vm::get<UObject*>(stack);
+            float score = vm::get<float>(stack);
+            vm::finish(stack);
+
+            UObject* pawnSender = instigatorToPawnHelper(self, sender);
+            if (!pawnSender) {
+                score = 0.0f;
+            } else if (pawnAllianceType(self, pawnSender) != 0 && !scriptedpawn::bFearDistress(self)) {
+                score = 0.0f;
+            } else if (engineClasses().scriptedPawn && pawnSender->isA(engineClasses().scriptedPawn) && !scriptedpawn::bDistressed(pawnSender)) {
+                score = 0.0f;
+            }
+            vm::ret<float>(result, score);
+        }
+
+        void nativeDeusExFragmentTick(UObject* self, Frame& stack, void*)
+        {
+            float deltaTime = vm::get<float>(stack);
+            (void)deltaTime;
+            vm::finish(stack);
+
+            if (World::current && World::current->levelInfo && levelinfo::NetMode(World::current->levelInfo) != 0 && actor::Role(self) == 4) {
+                return;
+            }
+
+            static UClass* fragCls = nullptr;
+            static size_t bSmokingOff = 0;
+            static size_t smokeGenOff = 0;
+            if (fragCls != self->cls && self->cls) {
+                fragCls = self->cls;
+                if (UProperty* p = fragCls->findProperty(Name("bSmoking"))) {
+                    bSmokingOff = p->offset;
+                }
+                if (UProperty* p = fragCls->findProperty(Name("smokeGen"))) {
+                    smokeGenOff = p->offset;
+                }
+            }
+            if (bSmokingOff && smokeGenOff && self->data) {
+                const bool smoking = (*reinterpret_cast<const uint32_t*>(self->data + bSmokingOff)) != 0;
+                UObject* smokeGen = *reinterpret_cast<UObject**>(self->data + smokeGenOff);
+                static const Name nameDying("Dying");
+                if (smoking && vm::stateName(self) != nameDying && !smokeGen) {
+                    static const Name nameAddSmoke("AddSmoke");
+                    vm::Call addSmokeCall(self, nameAddSmoke);
+                    if (addSmokeCall.valid()) {
+                        addSmokeCall.run();
+                    }
+                }
+            }
+
+            const float lifeSpan = actor::LifeSpan(self);
+            if (lifeSpan <= 2.0f) {
+                if (actor::Style(self) != 3) {
+                    actor::Style(self) = 3;
+                }
+                actor::ScaleGlow(self) = lifeSpan * 0.5f;
+            }
+        }
+
+        void nativeBloodDropTick(UObject* self, Frame& stack, void*)
+        {
+            float deltaTime = vm::get<float>(stack);
+            (void)deltaTime;
+            vm::finish(stack);
+
+            if (!World::current || !self || !self->data) {
+                return;
+            }
+            const Vector vel = actor::Velocity(self);
+            if (vel.x == 0.0f && vel.y == 0.0f && vel.z == 0.0f) {
+                static UClass* bloodSplatClass = nullptr;
+                if (!bloodSplatClass) {
+                    bloodSplatClass = objects::findClass("DeusEx.BloodSplat");
+                }
+                if (bloodSplatClass) {
+                    World::current->spawn(bloodSplatClass, self, Name(), actor::Location(self), Rotator { 16384, 0, 0 }, nullptr, false);
+                }
+                World::current->destroy(self);
+            } else {
+                CheckResult hit;
+                World::current->moveActor(self, {}, vectorRotation(vel), hit, false, false, false, false);
+            }
+        }
+
         void registerDeusExNatives()
         {
             vm::registerNative(2100, nativeConBindEvents);
@@ -1971,6 +2095,10 @@ namespace dx {
             vm::registerScriptOverride("DeusExDecoration", "Tick", nativeDeusExDecorationTick, 380, 0x82ddef2e84061961ULL);
             vm::registerScriptOverride("DeusExMover", "Tick", nativeDeusExMoverTick, 219, 0x37f52c05d193e9bbULL);
             vm::registerScriptOverride("Shadow", "Tick", nativeShadowTick, 532, 0x5efdaa05af2f576aULL);
+            vm::registerOptionalScriptOverride("ScriptedPawn", "InstigatorToPawn", nativeInstigatorToPawn, 175, 0xefdceb32e5404fa7ULL);
+            vm::registerOptionalScriptOverride("ScriptedPawn", "DistressScore", nativeDistressScore, 170, 0x0528430a0ab2da8dULL);
+            vm::registerOptionalScriptOverride("DeusExFragment", "Tick", nativeDeusExFragmentTick, 139, 0x032460bf404f721cULL);
+            vm::registerOptionalScriptOverride("BloodDrop", "Tick", nativeBloodDropTick, 68, 0x94f1de2a667fe431ULL);
         }
     }
 }

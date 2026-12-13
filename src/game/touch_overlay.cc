@@ -1342,7 +1342,133 @@ namespace game {
         renderGameplayOverlays(canvas, ptBr);
     }
 
+    namespace {
+        class GameplayOverlayRecorder final : public dx::Canvas2D {
+        public:
+            GameplayOverlayRecorder(
+                float w, float h,
+                std::vector<SolidRect>& outRects,
+                std::vector<SolidLine>& outLines,
+                std::function<void(bool, dx::BlendStyle, size_t)> onEmit)
+                : width_(w)
+                , height_(h)
+                , rects_(outRects)
+                , lines_(outLines)
+                , onEmit_(std::move(onEmit))
+            {
+            }
+
+            float width() const override { return width_; }
+            float height() const override { return height_; }
+            void setClip(float, float, float, float) override {}
+            void clearClip() override {}
+            void drawTile(dx::UTexture*, float, float, float, float, float, float, float, float, dx::LinearColor, dx::BlendStyle, bool) override {}
+
+            void drawRect(float x, float y, float w, float h, dx::LinearColor color, dx::BlendStyle style) override
+            {
+                const size_t idx = rects_.size();
+                rects_.push_back({ x, y, w, h, color });
+                onEmit_(false, style, idx);
+            }
+
+            void drawLine(float x1, float y1, float x2, float y2, dx::LinearColor color) override
+            {
+                const size_t idx = lines_.size();
+                lines_.push_back({ x1, y1, x2, y2, color });
+                onEmit_(true, dx::BlendStyle::Normal, idx);
+            }
+
+        private:
+            float width_;
+            float height_;
+            std::vector<SolidRect>& rects_;
+            std::vector<SolidLine>& lines_;
+            std::function<void(bool, dx::BlendStyle, size_t)> onEmit_;
+        };
+    }
+
     void TouchOverlayManager::renderGameplayOverlays(dx::Canvas2D& canvas, bool ptBr)
+    {
+        if (!canvas.fastPathEnabled() || augDrawerOpen_) {
+            renderGameplayOverlaysImpl(canvas, ptBr);
+            return;
+        }
+
+        GameplayOverlayKey key {};
+        key.width = static_cast<int>(canvas.width());
+        key.height = static_cast<int>(canvas.height());
+        key.ptBr = ptBr;
+        key.hasStickFinger = hasStickFinger_;
+        key.crouchToggled = crouchToggled_;
+        key.smartContext = settings_.smartContext;
+        key.ctxValid = ctx_.valid;
+        key.lowOrEmptyClip = ctx_.lowOrEmptyClip;
+        key.isLaserOn = ctx_.isLaserOn;
+        key.isScoped = ctx_.isScoped;
+        key.isCrouching = ctx_.isCrouching;
+        key.lightAugActive = ctx_.lightAugActive;
+        key.anyAugActive = ctx_.anyAugActive;
+        key.opacity = settings_.opacity;
+        key.scale = settings_.scale;
+        if (hasStickFinger_) {
+            key.stickOriginX = stickOriginX_;
+            key.stickOriginY = stickOriginY_;
+            key.stickCurX = stickCurX_;
+            key.stickCurY = stickCurY_;
+        }
+        key.frobKind = static_cast<uint8_t>(displayFrobKind_);
+        key.fireKind = static_cast<uint8_t>(ctx_.fireKind);
+
+        uint64_t lHash = 14695981039346656037ULL;
+        const auto* rawLayouts = reinterpret_cast<const uint8_t*>(layouts_.data());
+        for (size_t i = 0; i < sizeof(layouts_); ++i) {
+            lHash ^= rawLayouts[i];
+            lHash *= 1099511628211ULL;
+        }
+        key.layoutHash = lHash;
+
+        for (size_t i = 0; i < kTouchControlCount; ++i) {
+            TouchControlId id = static_cast<TouchControlId>(i);
+            if (isControlContextVisible(id)) {
+                key.visibleMask |= (1u << i);
+            }
+            if (buttons_[i].active) {
+                key.pressedMask |= (1u << i);
+            }
+        }
+
+        if (!gameplayCache_.valid || !(gameplayCache_.key == key)) {
+            gameplayCache_.rects.clear();
+            gameplayCache_.lines.clear();
+            gameplayCache_.runs.clear();
+            GameplayOverlayRecorder recorder(
+                canvas.width(), canvas.height(),
+                gameplayCache_.rects, gameplayCache_.lines,
+                [this](bool isLine, dx::BlendStyle style, size_t idx) {
+                    if (!gameplayCache_.runs.empty()) {
+                        auto& back = gameplayCache_.runs.back();
+                        if (back.isLine == isLine && back.style == style && back.first + back.count == idx) {
+                            back.count++;
+                            return;
+                        }
+                    }
+                    gameplayCache_.runs.push_back({ isLine, style, idx, 1 });
+                });
+            renderGameplayOverlaysImpl(recorder, ptBr);
+            gameplayCache_.key = key;
+            gameplayCache_.valid = true;
+        }
+
+        for (const auto& run : gameplayCache_.runs) {
+            if (run.isLine) {
+                canvas.drawSolidLines(gameplayCache_.lines.data() + run.first, run.count);
+            } else {
+                canvas.drawSolidRects(gameplayCache_.rects.data() + run.first, run.count, run.style);
+            }
+        }
+    }
+
+    void TouchOverlayManager::renderGameplayOverlaysImpl(dx::Canvas2D& canvas, bool ptBr)
     {
         const int w = static_cast<int>(canvas.width());
         const int h = static_cast<int>(canvas.height());

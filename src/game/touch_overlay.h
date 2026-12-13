@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/canvas.h"
+
 #include <SDL3/SDL.h>
 
 #include <array>
@@ -191,6 +193,7 @@ namespace game {
         void releaseTouchStickOnly(const TouchInputCallbacks& cb);
         void setButtonPressed(TouchControlId id, bool pressed, const TouchInputCallbacks& cb);
         void renderGameplayOverlays(dx::Canvas2D& canvas, bool ptBr);
+        void renderGameplayOverlaysImpl(dx::Canvas2D& canvas, bool ptBr);
         void renderAugDrawer(dx::Canvas2D& canvas, bool ptBr);
         int hitTestAugDrawer(float xNorm, float yNorm, int drawWidth, int drawHeight) const;
         void renderEditor(dx::Canvas2D& canvas, bool ptBr);
@@ -254,6 +257,52 @@ namespace game {
         TouchGameContext ctx_ {};
         TouchFrobKind displayFrobKind_ = TouchFrobKind::None;
         uint64_t lastFrobTicks_ = 0;
+
+        struct GameplayOverlayKey {
+            int width = 0;
+            int height = 0;
+            bool ptBr = false;
+            bool hasStickFinger = false;
+            bool crouchToggled = false;
+            bool smartContext = false;
+            bool ctxValid = false;
+            bool lowOrEmptyClip = false;
+            bool isLaserOn = false;
+            bool isScoped = false;
+            bool isCrouching = false;
+            bool lightAugActive = false;
+            bool anyAugActive = false;
+            float opacity = 0.0f;
+            float scale = 0.0f;
+            float stickOriginX = 0.0f;
+            float stickOriginY = 0.0f;
+            float stickCurX = 0.0f;
+            float stickCurY = 0.0f;
+            uint32_t visibleMask = 0;
+            uint32_t pressedMask = 0;
+            uint8_t frobKind = 0;
+            uint8_t fireKind = 0;
+            uint64_t layoutHash = 0;
+
+            bool operator==(const GameplayOverlayKey& o) const = default;
+        };
+
+        struct GameplayOverlayRun {
+            bool isLine = false;
+            dx::BlendStyle style = dx::BlendStyle::Normal;
+            size_t first = 0;
+            size_t count = 0;
+        };
+
+        struct GameplayOverlayCache {
+            bool valid = false;
+            GameplayOverlayKey key {};
+            std::vector<dx::Canvas2D::SolidRect> rects;
+            std::vector<dx::Canvas2D::SolidLine> lines;
+            std::vector<GameplayOverlayRun> runs;
+        };
+
+        GameplayOverlayCache gameplayCache_ {};
     };
 
 } // namespace game

@@ -53,6 +53,21 @@ namespace dx {
         void setTint(float r, float g, float b, float a) override;
         void setEye(const Vector& eye, const Vector& forward) override;
         void setDynamicLights(const std::vector<DynamicLight>& lights) override;
+        void setStaticLightShader(bool enabled) override { shader->setStaticLightShader(enabled); }
+        void setLitLightmapShader(bool enabled) override { shader->setLitLightmapShader(enabled); }
+        void setBakedLightmapShader(bool enabled) override { shader->setBakedLightmapShader(enabled); }
+        void setMirrorFastShader(bool enabled) override { shader->setMirrorFastShader(enabled); }
+        void setStreamRangeHint(bool enabled) override { shader->setStreamRangeHint(enabled); }
+#ifdef __ANDROID__
+        void setSequentialRangeIndices(bool enabled) override { shader->setSequentialRangeIndices(enabled); }
+#endif
+        void setGroupedLightUpload(bool enabled) override { shader->setGroupedLightUpload(enabled); }
+        bool prepareActorTextures() override { return shader->prepareActorTextures(); }
+        void setClippedActorTextures(bool enabled) override { shader->setClippedActorTextures(enabled); }
+        bool drawActorTextures(const int32_t* firsts, const uint32_t* texturesByRange, int32_t ranges, int32_t vertices) override
+        {
+            return shader->drawActorTextures(firsts, texturesByRange, ranges, vertices);
+        }
         void bindTexture(uint32_t texture) override;
         void bindLightmap(uint32_t texture) override;
 
@@ -68,7 +83,7 @@ namespace dx {
         void drawStaticRanges(uint32_t geometry, const int32_t* firsts, const int32_t* counts, int32_t ranges) override;
         uint32_t* beginStaticIndexUpload(uint32_t geometry, size_t indexCount, size_t& outByteOffset) override;
         void endStaticIndexUpload() override;
-        void drawStaticIndexed(uint32_t geometry, size_t byteOffset, int32_t count) override;
+        void drawStaticIndexed(uint32_t geometry, size_t byteOffset, int32_t count, int32_t firstVertex, int32_t lastVertex) override;
 
         uint32_t createQuery() override;
         void deleteQuery(uint32_t query) override;

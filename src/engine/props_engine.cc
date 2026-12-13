@@ -89,7 +89,11 @@ namespace dx {
                 offsets_actor.RemoteRole = cls->findProperty(Name("RemoteRole"))->offset;
                 offsets_actor.LastRenderTime = cls->findProperty(Name("LastRenderTime"))->offset;
                 offsets_actor.DistanceFromPlayer = cls->findProperty(Name("DistanceFromPlayer"))->offset;
-                offsets_actor.Owner = cls->findProperty(Name("Owner"))->offset;
+                {
+                    UProperty* ownerProp = cls->findProperty(Name("Owner"));
+                    offsets_actor.Owner = ownerProp->offset;
+                    ownerProp->isDestroyRelation = true;
+                }
                 offsets_actor.InitialState = cls->findProperty(Name("InitialState"))->offset;
                 offsets_actor.Group = cls->findProperty(Name("Group"))->offset;
                 offsets_actor.TimerRate = cls->findProperty(Name("TimerRate"))->offset;
@@ -120,7 +124,11 @@ namespace dx {
                 offsets_actor.LatentInt = cls->findProperty(Name("LatentInt"))->offset;
                 offsets_actor.LatentFloat = cls->findProperty(Name("LatentFloat"))->offset;
                 offsets_actor.LatentActor = cls->findProperty(Name("LatentActor"))->offset;
-                offsets_actor.Touching = cls->findProperty(Name("Touching"))->offset;
+                {
+                    UProperty* touchingProp = cls->findProperty(Name("Touching"));
+                    offsets_actor.Touching = touchingProp->offset;
+                    touchingProp->isDestroyRelation = true;
+                }
                 offsets_actor.Deleted = cls->findProperty(Name("Deleted"))->offset;
                 offsets_actor.CollisionTag = cls->findProperty(Name("CollisionTag"))->offset;
                 offsets_actor.LightingTag = cls->findProperty(Name("LightingTag"))->offset;

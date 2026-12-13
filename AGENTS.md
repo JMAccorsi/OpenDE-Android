@@ -15,6 +15,11 @@
 - GitHub release notes and public issue/PR text should be in **English**.
 - **Never commit, tag, or push** until the user explicitly asks.
 - Publish GitHub releases as **Pre-release** until the user explicitly approves `v1.1`.
+- **GitHub Release Notes Standard (Player-Facing):**
+  - **Title format:** `OpenDE Android vX.Y.Z-beta — <Short Theme>` (keep git tag unchanged for OTA compatibility).
+  - **Tone & clarity:** Write for general players, not engine developers. Focus on visible features, real-world FPS gains, and user-facing bug fixes — avoid internal C++ symbol names, struct fields, shader uniforms, or implementation hashes.
+  - **Structure:** 1–2 sentence summary, followed only by the relevant sections (`### What's New`, `### Performance`, `### Bug Fixes`), ending with a brief `### Updating` note (confirming OTA compatibility over `v0.5+` without losing saves/settings).
+  - **Publishing safely on PowerShell 5.1:** Always write release notes to a UTF-8 file (no BOM) and pass `--notes-file` to `gh release create`/`edit` (never inline multiline strings, which risk mangling escape sequences and Unicode dashes).
 
 ## 3. Windows, PowerShell 5.1, ADB & Token Efficiency
 - **PowerShell 5.1:** Never use `&&` (unsupported). Chain dependent commands with `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`.

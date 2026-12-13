@@ -64,6 +64,41 @@ namespace dx {
         return static_cast<float>(viewHeight);
     }
 
+    void GLCanvas::groupTextures(GLVertex* ordered)
+    {
+        for (size_t i = 0; i < batches.size(); ++i) {
+            Batch& head = batches[i];
+            if (head.smooth || (head.style != BlendStyle::Translucent && head.style != BlendStyle::Masked)) {
+                continue;
+            }
+            for (size_t j = i + 1; j < batches.size(); ++j) {
+                Batch& next = batches[j];
+                if (next.style != head.style || next.smooth || next.masked != head.masked
+                    || next.primitive != head.primitive || next.clipping != head.clipping
+                    || (head.clipping && !std::equal(head.clipRect, head.clipRect + 4, next.clipRect))) {
+                    break;
+                }
+                int slot = 0;
+                if (next.texture != head.texture) {
+                    auto* end = head.extraTextures + head.extraCount;
+                    auto* match = std::find(head.extraTextures, end, next.texture);
+                    slot = static_cast<int>(match - head.extraTextures) + 1;
+                    if (match == end) {
+                        if (head.extraCount == 3) break;
+                        head.extraTextures[head.extraCount++] = next.texture;
+                    }
+                }
+                // The first batch's lightmap coordinates are zero in the canvas.
+                for (int32_t v = next.first; v < next.first + next.count; ++v) {
+                    ordered[static_cast<size_t>(v)].lu = static_cast<float>(slot);
+                }
+                head.count += next.count;
+                next.count = 0;
+                i = j;
+            }
+        }
+    }
+
     void GLCanvas::flush()
     {
         if (vertices.empty() || batches.empty()) {
@@ -75,25 +110,52 @@ namespace dx {
         }
         shader.use();
         const bool needReorder = spans.size() > batches.size();
-        if (needReorder) {
-            sortedVertices.resize(vertices.size());
-            GLVertex* dst = sortedVertices.data();
-            int32_t cursor = 0;
-            for (Batch& batch : batches) {
-                batch.first = cursor;
-                int32_t spanIdx = batch.headSpan;
-                while (spanIdx >= 0) {
-                    const QuadSpan& sp = spans[static_cast<size_t>(spanIdx)];
-                    if (sp.count > 0) {
-                        std::memcpy(dst + cursor, vertices.data() + sp.first, static_cast<size_t>(sp.count) * sizeof(GLVertex));
-                        cursor += sp.count;
+        bool uploadedDirect = false;
+        if (fastPath && needReorder) {
+            if (GLVertex* dst = shader.beginUpload(vertices.size())) {
+                int32_t cursor = 0;
+                for (Batch& batch : batches) {
+                    batch.first = cursor;
+                    int32_t spanIdx = batch.headSpan;
+                    while (spanIdx >= 0) {
+                        const QuadSpan& sp = spans[static_cast<size_t>(spanIdx)];
+                        if (sp.count > 0) {
+                            std::memcpy(dst + cursor, vertices.data() + sp.first, static_cast<size_t>(sp.count) * sizeof(GLVertex));
+                            cursor += sp.count;
+                        }
+                        spanIdx = sp.next;
                     }
-                    spanIdx = sp.next;
+                }
+                if (multiTextureBatches && shader.supportsCanvasMulti()) {
+                    groupTextures(dst);
+                }
+                shader.endUpload();
+                uploadedDirect = true;
+            }
+        }
+        if (!uploadedDirect) {
+            if (needReorder) {
+                sortedVertices.resize(vertices.size());
+                GLVertex* dst = sortedVertices.data();
+                int32_t cursor = 0;
+                for (Batch& batch : batches) {
+                    batch.first = cursor;
+                    int32_t spanIdx = batch.headSpan;
+                    while (spanIdx >= 0) {
+                        const QuadSpan& sp = spans[static_cast<size_t>(spanIdx)];
+                        if (sp.count > 0) {
+                            std::memcpy(dst + cursor, vertices.data() + sp.first, static_cast<size_t>(sp.count) * sizeof(GLVertex));
+                            cursor += sp.count;
+                        }
+                        spanIdx = sp.next;
+                    }
                 }
             }
-            shader.upload(sortedVertices);
-        } else {
-            shader.upload(vertices);
+            auto& ordered = needReorder ? sortedVertices : vertices;
+            if (multiTextureBatches && shader.supportsCanvasMulti()) {
+                groupTextures(ordered.data());
+            }
+            shader.upload(ordered);
         }
         shader.setViewProj(orthoMatrix(static_cast<float>(viewWidth), static_cast<float>(viewHeight)));
         shader.setPan(0, 0);
@@ -113,6 +175,7 @@ namespace dx {
         int32_t lastFlags = 0;
         BlendMode lastMode = BlendMode::Opaque;
         uint32_t lastTexture = 0;
+        int extraUnits = 0;
 
         for (const Batch& batch : batches) {
             if (batch.count <= 0) {
@@ -176,6 +239,18 @@ namespace dx {
             }
 
             uint32_t wantedSampler = batch.smooth ? 0 : nearestSampler;
+            if (batch.extraCount) {
+                flags |= SHADER_CanvasMulti;
+                for (int i = 0; i < batch.extraCount; ++i) {
+                    const auto unit = static_cast<GLuint>(i + 2);
+                    glActiveTexture(GL_TEXTURE0 + unit);
+                    glBindTexture(GL_TEXTURE_2D, batch.extraTextures[i]);
+                    if (i >= extraUnits) glBindSampler(unit, nearestSampler);
+                    statTexSwitches++;
+                }
+                extraUnits = std::max(extraUnits, batch.extraCount);
+                glActiveTexture(GL_TEXTURE0);
+            }
             if (wantedSampler != activeSampler) {
                 glBindSampler(0, wantedSampler);
                 activeSampler = wantedSampler;
@@ -204,6 +279,10 @@ namespace dx {
         if (activeSampler != 0) {
             glBindSampler(0, 0);
         }
+        for (int i = 0; i < extraUnits; ++i) {
+            glBindSampler(static_cast<GLuint>(i + 2), 0);
+        }
+        if (lastFlags & SHADER_CanvasMulti) shader.setFlags(SHADER_Textured);
         if (scissorActive) {
             glDisable(GL_SCISSOR_TEST);
         }
@@ -256,6 +335,25 @@ namespace dx {
             }
         }
         const int32_t curVert = static_cast<int32_t>(vertices.size());
+        if (fastPath && !batches.empty()) {
+            Batch& last = batches.back();
+            const bool sameClip = last.clipping == effectiveClip && (!effectiveClip || std::equal(last.clipRect, last.clipRect + 4, clipRect));
+            if (sameClip && last.texture == texture && last.style == style && last.masked == masked && last.smooth == smooth && last.primitive == primitive) {
+                last.minX = std::min(last.minX, minX);
+                last.minY = std::min(last.minY, minY);
+                last.maxX = std::max(last.maxX, maxX);
+                last.maxY = std::max(last.maxY, maxY);
+                QuadSpan& tail = spans[static_cast<size_t>(last.tailSpan)];
+                if (tail.first + tail.count != curVert) {
+                    const int32_t newSpan = static_cast<int32_t>(spans.size());
+                    spans.push_back({ curVert, 0, -1 });
+                    spans[static_cast<size_t>(last.tailSpan)].next = newSpan;
+                    last.tailSpan = newSpan;
+                }
+                activeBatchIndex = batches.size() - 1;
+                return;
+            }
+        }
         for (int32_t k = static_cast<int32_t>(batches.size()) - 1; k >= 0; --k) {
             Batch& cand = batches[static_cast<size_t>(k)];
             const bool sameClip = cand.clipping == effectiveClip && (!effectiveClip || std::equal(cand.clipRect, cand.clipRect + 4, clipRect));
@@ -423,5 +521,108 @@ namespace dx {
         Batch& batch = batches[activeBatchIndex];
         batch.count += 2;
         spans[static_cast<size_t>(batch.tailSpan)].count += 2;
+    }
+
+    void GLCanvas::drawSolidRects(const SolidRect* rects, size_t count, BlendStyle style)
+    {
+        if (count == 0 || style == BlendStyle::None) {
+            return;
+        }
+        if (!fastPath) {
+            Canvas2D::drawSolidRects(rects, count, style);
+            return;
+        }
+        BlendStyle resolved = style == BlendStyle::Masked ? BlendStyle::Normal : style;
+        float minX = std::min(rects[0].x, rects[0].x + rects[0].w);
+        float minY = std::min(rects[0].y, rects[0].y + rects[0].h);
+        float maxX = std::max(rects[0].x, rects[0].x + rects[0].w);
+        float maxY = std::max(rects[0].y, rects[0].y + rects[0].h);
+        for (size_t i = 1; i < count; ++i) {
+            const float x0 = std::min(rects[i].x, rects[i].x + rects[i].w);
+            const float y0 = std::min(rects[i].y, rects[i].y + rects[i].h);
+            const float x1 = std::max(rects[i].x, rects[i].x + rects[i].w);
+            const float y1 = std::max(rects[i].y, rects[i].y + rects[i].h);
+            minX = std::min(minX, x0);
+            minY = std::min(minY, y0);
+            maxX = std::max(maxX, x1);
+            maxY = std::max(maxY, y1);
+        }
+        prepare(textures.white(), resolved, false, false, GL_TRIANGLES, minX - 0.5f, minY - 0.5f, maxX + 0.5f, maxY + 0.5f);
+        const bool isModulated = (resolved == BlendStyle::Modulated);
+        const size_t base = vertices.size();
+        vertices.resize(base + count * 6);
+        GLVertex* dst = vertices.data() + base;
+        for (size_t i = 0; i < count; ++i) {
+            const SolidRect& r = rects[i];
+            LinearColor color = isModulated ? LinearColor { 1, 1, 1, 1 } : r.color;
+            GLVertex v00;
+            v00.x = r.x;
+            v00.y = r.y;
+            v00.u = 0.0f;
+            v00.v = 0.0f;
+            v00.setColor(color.r, color.g, color.b, color.a);
+            GLVertex v10 = v00;
+            v10.x = r.x + r.w;
+            v10.u = 1.0f;
+            GLVertex v11 = v10;
+            v11.y = r.y + r.h;
+            v11.v = 1.0f;
+            GLVertex v01 = v00;
+            v01.y = r.y + r.h;
+            v01.v = 1.0f;
+            dst[0] = v00;
+            dst[1] = v10;
+            dst[2] = v11;
+            dst[3] = v00;
+            dst[4] = v11;
+            dst[5] = v01;
+            dst += 6;
+        }
+        const int32_t added = static_cast<int32_t>(count * 6);
+        Batch& b = batches[activeBatchIndex];
+        b.count += added;
+        spans[static_cast<size_t>(b.tailSpan)].count += added;
+    }
+
+    void GLCanvas::drawSolidLines(const SolidLine* lines, size_t count)
+    {
+        if (count == 0) {
+            return;
+        }
+        if (!fastPath) {
+            Canvas2D::drawSolidLines(lines, count);
+            return;
+        }
+        float minX = std::min(lines[0].x1, lines[0].x2);
+        float minY = std::min(lines[0].y1, lines[0].y2);
+        float maxX = std::max(lines[0].x1, lines[0].x2);
+        float maxY = std::max(lines[0].y1, lines[0].y2);
+        for (size_t i = 1; i < count; ++i) {
+            minX = std::min(minX, std::min(lines[i].x1, lines[i].x2));
+            minY = std::min(minY, std::min(lines[i].y1, lines[i].y2));
+            maxX = std::max(maxX, std::max(lines[i].x1, lines[i].x2));
+            maxY = std::max(maxY, std::max(lines[i].y1, lines[i].y2));
+        }
+        prepare(textures.white(), BlendStyle::Normal, false, true, GL_LINES, minX - 1.0f, minY - 1.0f, maxX + 1.0f, maxY + 1.0f);
+        const size_t base = vertices.size();
+        vertices.resize(base + count * 2);
+        GLVertex* dst = vertices.data() + base;
+        for (size_t i = 0; i < count; ++i) {
+            const SolidLine& l = lines[i];
+            GLVertex a;
+            a.x = l.x1 + 0.5f;
+            a.y = l.y1 + 0.5f;
+            a.setColor(l.color.r, l.color.g, l.color.b, l.color.a);
+            GLVertex b = a;
+            b.x = l.x2 + 0.5f;
+            b.y = l.y2 + 0.5f;
+            dst[0] = a;
+            dst[1] = b;
+            dst += 2;
+        }
+        const int32_t added = static_cast<int32_t>(count * 2);
+        Batch& batch = batches[activeBatchIndex];
+        batch.count += added;
+        spans[static_cast<size_t>(batch.tailSpan)].count += added;
     }
 }

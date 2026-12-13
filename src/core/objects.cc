@@ -860,6 +860,28 @@ namespace dx {
             return cls;
         }
 
+        static int32_t classExport(const Linker& linker, Name className)
+        {
+            static const Name metaClass("Class");
+            if (!cacheClassExports) {
+                return linker.findExport(className, metaClass, "*");
+            }
+            // Export metadata is immutable for the lifetime of a package.
+            // Cache the file reference, so rebind() and live-class fallback
+            // still take effect. A reloaded package gets a new loadOrder.
+            struct Entry {
+                uint64_t loadOrder;
+                Name name;
+                int32_t ref;
+            };
+            static thread_local Entry entries[256] {};
+            Entry& entry = entries[(className.index() ^ linker.loadOrder) % std::size(entries)];
+            if (entry.loadOrder != linker.loadOrder || entry.name != className) {
+                entry = { linker.loadOrder, className, linker.findExport(className, metaClass, "*") };
+            }
+            return entry.ref;
+        }
+
         UClass* findClass(std::string_view path)
         {
             std::string text(path);
@@ -868,7 +890,7 @@ namespace dx {
                 std::string packageName = text.substr(0, text.find('.'));
                 Name className(text.substr(dot + 1));
                 Linker* linker = loadPackage(Name(packageName));
-                int32_t ref = linker ? linker->findExport(className, Name("Class"), "*") : 0;
+                int32_t ref = linker ? classExport(*linker, className) : 0;
                 if (ref == 0) {
                     auto it = registry().intrinsics.find(className);
                     if (linker && it != registry().intrinsics.end()) {
@@ -895,7 +917,7 @@ namespace dx {
                 return intrinsicClass(className);
             }
             for (auto& [packageName, linker] : registry().linkers) {
-                int32_t ref = linker->findExport(className, Name("Class"), "*");
+                int32_t ref = classExport(*linker, className);
                 if (ref != 0) {
                     UClass* cls = cast<UClass>(linker->object(ref));
                     ensureLoaded(cls);

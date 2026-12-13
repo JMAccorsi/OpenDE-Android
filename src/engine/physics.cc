@@ -880,6 +880,9 @@ namespace dx {
                         vm::Call(a, Name("InterpolateEnd")).obj(target).run();
                         if (dest) {
                             actor::Target(a) = next;
+                            if (next) {
+                                next->everReferenced = true;
+                            }
                         }
                     }
                 } else if (actor::PhysRate(a) < 0 && destAlpha < 0) {
@@ -890,6 +893,9 @@ namespace dx {
                         vm::Call(a, Name("InterpolateEnd")).obj(target).run();
                         if (dest) {
                             actor::Target(a) = prev;
+                            if (prev) {
+                                prev->everReferenced = true;
+                            }
                         }
                     }
                     vm::Call(a, Name("InterpolateEnd")).obj(nullptr).run();

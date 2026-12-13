@@ -14,6 +14,9 @@ namespace dx {
 
         void begin(int width, int height);
         void flush();
+        void setMultiTextureBatches(bool enabled) override { multiTextureBatches = enabled; }
+        void setFastPath(bool enabled) override { fastPath = enabled; }
+        bool fastPathEnabled() const override { return fastPath; }
         void getStats(int32_t& outBatches, int32_t& outVerts, int32_t& outSampler, int32_t& outScissor, int32_t& outTex, int32_t& outState) const;
 
         float width() const override;
@@ -23,10 +26,14 @@ namespace dx {
         void drawTile(UTexture* texture, float x, float y, float w, float h, float u, float v, float ul, float vl, LinearColor color, BlendStyle style, bool smooth) override;
         void drawRect(float x, float y, float w, float h, LinearColor color, BlendStyle style) override;
         void drawLine(float x1, float y1, float x2, float y2, LinearColor color) override;
+        void drawSolidRects(const SolidRect* rects, size_t count, BlendStyle style) override;
+        void drawSolidLines(const SolidLine* lines, size_t count) override;
 
     private:
         struct Batch {
             uint32_t texture = 0;
+            uint32_t extraTextures[3] = {};
+            int extraCount = 0;
             BlendStyle style = BlendStyle::Normal;
             bool masked = false;
             bool smooth = true;
@@ -50,12 +57,15 @@ namespace dx {
         };
 
         void prepare(uint32_t texture, BlendStyle style, bool masked, bool smooth, uint32_t primitive, float minX, float minY, float maxX, float maxY);
+        void groupTextures(GLVertex* ordered);
 
         UberShader& shader;
         TextureCache& textures;
         int viewWidth = 1;
         int viewHeight = 1;
         bool clipping = false;
+        bool multiTextureBatches = false;
+        bool fastPath = false;
         int clipRect[4] = {};
         std::vector<Batch> batches;
         std::vector<QuadSpan> spans;

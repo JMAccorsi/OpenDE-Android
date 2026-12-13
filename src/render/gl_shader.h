@@ -19,6 +19,19 @@ namespace dx {
         void nextFrame();
         int32_t drawCalls() const { return frameDrawCalls; }
         int32_t triangles() const { return frameTriangles; }
+        bool supportsCanvasMulti() const;
+        void setStaticLightShader(bool enabled);
+        void setLitLightmapShader(bool enabled);
+        void setBakedLightmapShader(bool enabled);
+        void setMirrorFastShader(bool enabled);
+        void setStreamRangeHint(bool enabled) { streamRangeHint = enabled; }
+#ifdef __ANDROID__
+        void setSequentialRangeIndices(bool enabled);
+#endif
+        void setGroupedLightUpload(bool enabled);
+        bool prepareActorTextures(bool clipped = false);
+        void setClippedActorTextures(bool enabled);
+        bool drawActorTextures(const int32_t* firsts, const uint32_t* textures, int32_t ranges, int32_t vertices);
 
         void use();
         void setViewProj(const Mat4& matrix);
@@ -47,7 +60,7 @@ namespace dx {
         void drawStaticRanges(uint32_t vao, const int32_t* firsts, const int32_t* counts, int32_t ranges);
         uint32_t* beginStaticIndexUpload(uint32_t vao, size_t indexCount, size_t& outByteOffset);
         void endStaticIndexUpload();
-        void drawStaticIndexed(uint32_t vao, size_t byteOffset, int32_t count);
+        void drawStaticIndexed(uint32_t vao, size_t byteOffset, int32_t count, int32_t firstVertex, int32_t lastVertex);
         uint32_t createStatic(const std::vector<GLVertex>& vertices, uint32_t& buffer);
         void invalidateTexture();
         void invalidateLightmap();
@@ -66,12 +79,14 @@ namespace dx {
             int32_t lightPosition = -1;
             int32_t lightColor = -1;
             int32_t lightDirection = -1;
+            int32_t lightData = -1;
             int32_t eye = -1;
             int32_t forward = -1;
             int32_t clipPlanes = -1;
             int32_t clipCount = -1;
             int32_t occlusion = -1;
             int32_t gamma = -1;
+            int32_t textureStarts = -1;
         };
 
         struct State {
@@ -81,9 +96,8 @@ namespace dx {
             float scale[2] = { 1, 1 };
             float tint[4] = { 1, 1, 1, 1 };
             int32_t lightCount = 0;
-            float lightPositions[MaxDynamicLights * 4] = {};
-            float lightColors[MaxDynamicLights * 4] = {};
-            float lightDirections[MaxDynamicLights * 4] = {};
+            // Three adjacent blocks of lightCount vec4s: position, color, direction.
+            float lightData[MaxDynamicLights * 12] = {};
             float eye[3] = {};
             float forward[3] = {};
             float clipPlanes[32] = {};
@@ -98,11 +112,38 @@ namespace dx {
         int32_t targetIndex() const;
         void markOthersDirty(uint32_t mask);
         void sendState();
+        void uploadLightUniforms() const;
+        void initializeProgram(int32_t index);
         void syncDirtyState();
         float activeGamma() const;
         void bindVao(uint32_t vao);
 
+        static constexpr int32_t CanvasProgram = 12;
+#ifdef __ANDROID__
+        static constexpr int32_t StaticLightProgram = CanvasProgram + 1;
+        static constexpr int32_t LitLightmapProgram = StaticLightProgram + 2;
+        static constexpr int32_t BakedLightmapProgram = LitLightmapProgram + 1;
+        static constexpr int32_t ClipStaticLightProgram = BakedLightmapProgram + 1;
+        static constexpr int32_t ClipLitLightmapProgram = ClipStaticLightProgram + 1;
+        static constexpr int32_t ClipBakedLightmapProgram = ClipLitLightmapProgram + 1;
+        static constexpr int32_t ActorTextureProgram = ClipBakedLightmapProgram + 1;
+        static constexpr int32_t ClippedActorTextureProgram = ActorTextureProgram + 1;
+        static constexpr int32_t GroupedProgram = ClippedActorTextureProgram + 1;
+        // Counterparts of the 12 general programs and the lit lightmap specialization.
+        static constexpr int32_t GroupedLitProgram = GroupedProgram + 12;
+        static constexpr int32_t ProgramCount = GroupedLitProgram + 1;
+        int32_t initializedPrograms = GroupedProgram;
+        bool groupedLightUpload = false;
+        bool staticLightShader = false;
+        bool litLightmapShader = false;
+        bool bakedLightmapShader = false;
+        bool mirrorFastShader = false;
+        bool clippedActorTextures = false;
+        uint32_t sequentialRangeEbo = 0;
+#else
         static constexpr int32_t ProgramCount = 12;
+        static constexpr int32_t initializedPrograms = ProgramCount;
+#endif
 
         uint32_t programs[ProgramCount] = {};
         Locations locations[ProgramCount];
@@ -111,6 +152,8 @@ namespace dx {
         int32_t current = 0;
         State state;
         bool smoothLightmapActive = false;
+        float currentDetailDistance = 380.0f;
+        bool streamRangeHint = false;
         bool mrtOcclusionActive = false;
         uint32_t boundTexture = ~0u;
         uint32_t boundLightmap = ~0u;

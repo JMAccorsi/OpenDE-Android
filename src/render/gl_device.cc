@@ -394,9 +394,9 @@ namespace dx {
         shader->endStaticIndexUpload();
     }
 
-    void GLRenderDevice::drawStaticIndexed(uint32_t geometry, size_t byteOffset, int32_t count)
+    void GLRenderDevice::drawStaticIndexed(uint32_t geometry, size_t byteOffset, int32_t count, int32_t firstVertex, int32_t lastVertex)
     {
-        shader->drawStaticIndexed(geometry, byteOffset, count);
+        shader->drawStaticIndexed(geometry, byteOffset, count, firstVertex, lastVertex);
     }
 
     uint32_t GLRenderDevice::createQuery()
